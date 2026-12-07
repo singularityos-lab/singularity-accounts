@@ -52,7 +52,7 @@ executable('singularity-accounts',
 )
 
 webkit_dep = dependency('webkitgtk-6.0', required: false)
-gtk_dep = dependency('gtk4', required: false)
+gtk_dep = dependency('sit-1', required: false)
 if webkit_dep.found() and gtk_dep.found()
   libsingularity_dep = dependency('singularity-1.0', fallback: ['libsingularity', 'libsingularity_dep'])
   executable('singularity-accounts-signin',
@@ -67,7 +67,7 @@ if webkit_dep.found() and gtk_dep.found()
 endif
 
 fuse_dep = dependency('fuse3', version: '>= 3.10', required: false)
-mount_gtk_dep = dependency('gtk4', required: false)
+mount_gtk_dep = dependency('sit-1', required: false)
 if fuse_dep.found() and mount_gtk_dep.found()
   mount_lib_dep = dependency('singularity-1.0', fallback: ['libsingularity', 'libsingularity_dep'])
   posix_dep = meson.get_compiler('vala').find_library('posix')

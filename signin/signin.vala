@@ -1,4 +1,4 @@
-using Gtk;
+using Sit;
 using Singularity.AccountsDaemon;
 
 namespace Singularity.AccountsSignIn {
@@ -29,7 +29,7 @@ namespace Singularity.AccountsSignIn {
         private bool done;
         private bool local_flow;
 
-        public SignInWindow(Gtk.Application app, string flow_id, string url, string provider_name, string provider_icon) {
+        public SignInWindow(Sit.Application app, string flow_id, string url, string provider_name, string provider_icon) {
             base(app);
             this.flow_id = flow_id;
             this.start_url = url;
