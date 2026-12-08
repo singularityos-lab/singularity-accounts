@@ -16,11 +16,11 @@ namespace Singularity.AccountsDaemon {
             try {
                 bool ok = yield Secret.password_store(schema(), Secret.COLLECTION_DEFAULT,
                     _("Online account %s (%s)").printf(r.identity, kind), secret, null, "account", r.id, "kind", kind);
-                if (!ok) throw new AccountsError.UNAVAILABLE(_("The keyring did not store the secret"));
+                if (!ok) throw new AccountsError.UNAVAILABLE(_("The keyring failed to store the secret"));
             } catch (AccountsError e) {
                 throw e;
             } catch (Error e) {
-                throw new AccountsError.UNAVAILABLE(_("The keyring is not available: %s").printf(e.message));
+                throw new AccountsError.UNAVAILABLE(_("Keyring unavailable: %s").printf(e.message));
             }
         }
 
@@ -28,7 +28,7 @@ namespace Singularity.AccountsDaemon {
             try {
                 return yield Secret.password_lookup(schema(), null, "account", account_id, "kind", kind);
             } catch (Error e) {
-                throw new AccountsError.UNAVAILABLE(_("The keyring is not available: %s").printf(e.message));
+                throw new AccountsError.UNAVAILABLE(_("Keyring unavailable: %s").printf(e.message));
             }
         }
 

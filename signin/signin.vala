@@ -73,7 +73,7 @@ namespace Singularity.AccountsSignIn {
             web.load_failed.connect((ev, uri, error) => {
                 if (handed_over || error.matches(WebKit.NetworkError.quark(), WebKit.NetworkError.CANCELLED)) return false;
                 if (error.matches(WebKit.PolicyError.quark(), WebKit.PolicyError.FRAME_LOAD_INTERRUPTED_BY_POLICY_CHANGE)) return false;
-                show_status("network-error", _("Could Not Open the Sign-In Page"), error.message, true);
+                show_status("network-error", _("Can't Open the Sign-In Page"), error.message, true);
                 return true;
             });
             web.hexpand = true;

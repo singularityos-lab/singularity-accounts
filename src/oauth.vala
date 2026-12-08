@@ -346,7 +346,7 @@ namespace Singularity.AccountsDaemon {
             try {
                 body = yield read_bounded(session, msg, 1024 * 1024, Priority.DEFAULT, null);
             } catch (Error e) {
-                throw new AccountsError.NETWORK(_("Could not reach the sign-in server: %s").printf(e.message));
+                throw new AccountsError.NETWORK(_("Can't reach the sign-in server: %s").printf(e.message));
             }
             string text = bytes_text(body);
             if (msg.status_code >= 200 && msg.status_code < 300) return TokenSet.parse(text);
@@ -361,7 +361,7 @@ namespace Singularity.AccountsDaemon {
             } catch (Error e) {
             }
             if (error == "invalid_grant" || error == "interaction_required" || error == "consent_required") {
-                throw new AccountsError.NEEDS_REAUTH(_("The sign-in expired or was revoked. Sign in again."));
+                throw new AccountsError.NEEDS_REAUTH(_("Sign-in expired or revoked. Sign in again."));
             }
             if (error == "invalid_client" || error == "unauthorized_client") {
                 throw new AccountsError.NOT_CONFIGURED(_("The provider rejected this system's registration (%s)").printf(error));

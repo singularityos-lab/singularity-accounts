@@ -49,7 +49,7 @@ namespace Singularity.AccountsDaemon {
             try {
                 store.save();
             } catch (Error e) {
-                throw new AccountsError.UNAVAILABLE(_("Could not save the account list: %s").printf(e.message));
+                throw new AccountsError.UNAVAILABLE(_("Can't save the account list: %s").printf(e.message));
             }
         }
 
@@ -560,7 +560,7 @@ namespace Singularity.AccountsDaemon {
             if (ews == "" && server != "") ews = Providers.normalize_server(server) + "/EWS/Exchange.asmx";
             if (ews == "") {
                 if (refused) throw new AccountsError.AUTH_FAILED(_("The server refused the user name or password"));
-                throw new AccountsError.PROTOCOL(_("Could not find the Exchange server for %s. Enter the server name.").printf(domain));
+                throw new AccountsError.PROTOCOL(_("No Exchange server found for %s. Enter the server name.").printf(domain));
             }
             var probe = yield http.request("POST", ews, HttpProbe.basic(user, secret), "text/xml; charset=utf-8", EWS_PROBE);
             if (probe.status == 401) {

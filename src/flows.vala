@@ -30,7 +30,7 @@ namespace Singularity.AccountsDaemon {
         protected void arm_timeout(uint seconds) {
             timeout_id = Timeout.add_seconds(seconds, () => {
                 timeout_id = 0;
-                finish(null, _("The sign-in took too long and was stopped. Try again."));
+                finish(null, _("Sign-in timed out. Try again."));
                 return Source.REMOVE;
             });
         }
@@ -119,7 +119,7 @@ namespace Singularity.AccountsDaemon {
                 foreach (var uri in server.get_uris()) port = uri.get_port();
             } catch (Error e) {
                 if (fixed_port != 0) throw new AccountsError.UNAVAILABLE(_("Port %u is in use by another program. Close it and sign in again.").printf(fixed_port));
-                throw new AccountsError.UNAVAILABLE(_("Could not start the sign-in listener: %s").printf(e.message));
+                throw new AccountsError.UNAVAILABLE(_("Can't start the sign-in listener: %s").printf(e.message));
             }
             try {
                 if (fixed_port == 0) server.listen_local(port, Soup.ServerListenOptions.IPV6_ONLY);
@@ -142,23 +142,23 @@ namespace Singularity.AccountsDaemon {
                 return;
             }
             if (query.lookup("state") != state) {
-                respond(msg, 400, _("Sign-In Failed"), _("The answer did not belong to this sign-in. Start again from Settings."));
+                respond(msg, 400, _("Sign-In Failed"), _("The reply belongs to another sign-in. Start again from Settings."));
                 return;
             }
             answered = true;
             string? error = query.lookup("error");
             if (error != null) {
-                respond(msg, 200, _("Sign-In Cancelled"), _("You can close this tab and go back to Settings."));
+                respond(msg, 200, _("Sign-In Cancelled"), _("Signed in. Close this tab."));
                 finish(null, error == "access_denied" ? _("Access was not granted.") : _("The provider reported an error: %s").printf(query.lookup("error_description") ?? error));
                 return;
             }
             string? code = query.lookup("code");
             if (code == null) {
-                respond(msg, 400, _("Sign-In Failed"), _("The provider did not send an authorization code."));
-                finish(null, _("The provider did not send an authorization code."));
+                respond(msg, 400, _("Sign-In Failed"), _("The provider sent no authorization code."));
+                finish(null, _("The provider sent no authorization code."));
                 return;
             }
-            respond(msg, 200, _("Signed In"), _("You can close this tab and go back to Settings."));
+            respond(msg, 200, _("Signed In"), _("Signed in. Close this tab."));
             exchange.begin(code);
         }
 

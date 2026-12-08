@@ -69,7 +69,7 @@ namespace Singularity.AccountsDaemon {
                         host = Uri.parse(current, UriFlags.NONE).get_host() ?? current;
                     } catch (UriError ue) {
                     }
-                    throw new AccountsError.NETWORK(_("Could not reach %s: %s").printf(host, e.message));
+                    throw new AccountsError.NETWORK(_("Can't reach %s: %s").printf(host, e.message));
                 }
                 uint status = msg.status_code;
                 if (status == 301 || status == 302 || status == 303 || status == 307 || status == 308) {
@@ -125,7 +125,7 @@ namespace Singularity.AccountsDaemon {
                 var conn = yield client.connect_to_host_async(host, port, null);
                 set_stream(conn);
             } catch (Error e) {
-                throw new AccountsError.NETWORK(_("Could not reach %s: %s").printf(host, e.message));
+                throw new AccountsError.NETWORK(_("Can't reach %s: %s").printf(host, e.message));
             }
         }
 
