@@ -51,13 +51,13 @@ executable('singularity-accounts',
   install_dir: get_option('libexecdir'),
 )
 
-webkit_dep = dependency('webkitgtk-6.0', required: false)
+webview_dep = dependency('sit-web-view', required: false)
 gtk_dep = dependency('sit-1', required: false)
-if webkit_dep.found() and gtk_dep.found()
+if webview_dep.found() and gtk_dep.found()
   libsingularity_dep = dependency('singularity-1.0', fallback: ['libsingularity', 'libsingularity_dep'])
   executable('singularity-accounts-signin',
     files('src/errors.vala', 'src/redirect.vala', 'signin/signin.vala'),
-    dependencies: [glib_dep, gio_dep, gtk_dep, webkit_dep, gee_dep, libsingularity_dep],
+    dependencies: [glib_dep, gio_dep, gtk_dep, webview_dep, gee_dep, libsingularity_dep],
     vala_args: ['--vapidir=' + meson.global_build_root() / 'subprojects' / 'libsingularity'],
     c_args: ['-DG_LOG_DOMAIN="singularity-accounts-signin"'],
     install: true,

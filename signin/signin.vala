@@ -19,6 +19,7 @@ namespace Singularity.AccountsSignIn {
         private string redirect_uri;
         private string provider_name;
         private string provider_icon;
+        private Sit.WebView view;
         private WebKit.WebView web;
         private Stack stack;
         private Singularity.Widgets.StatusPage status;
@@ -53,7 +54,8 @@ namespace Singularity.AccountsSignIn {
             add_bubble_text(_("Cancel"), () => cancel_and_close());
 
             var session = new WebKit.NetworkSession.ephemeral();
-            web = (WebKit.WebView) Object.new(typeof(WebKit.WebView), "network-session", session);
+            web = (WebKit.WebView) Object.new(typeof(WebKit.WebView), "display", Sit.WebView.get_display(), "network-session", session);
+            view = (Sit.WebView) new Sit.WebView.with_web_view(web);
             var settings = web.get_settings();
             settings.set_user_agent_with_application_details("Singularity", "1.0");
             settings.enable_developer_extras = false;
@@ -76,14 +78,14 @@ namespace Singularity.AccountsSignIn {
                 show_status("network-error", _("Can't Open the Sign-In Page"), error.message, true);
                 return true;
             });
-            web.hexpand = true;
-            web.vexpand = true;
-            Singularity.Widgets.apply_view_edge(web);
+            view.hexpand = true;
+            view.vexpand = true;
+            Singularity.Widgets.apply_view_edge(view);
 
             status = new Singularity.Widgets.StatusPage();
             stack = new Stack();
             stack.transition_type = StackTransitionType.CROSSFADE;
-            stack.add_named(web, "web");
+            stack.add_named(view, "web");
             stack.add_named(status, "status");
             var edge = new Box(Orientation.VERTICAL, 0);
             edge.append(stack);
