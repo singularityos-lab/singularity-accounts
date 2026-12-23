@@ -167,14 +167,16 @@ struct Controller implements cells.Handle<Controller> {
     fn Sync(self) void {
         if self.stopping() return
         const seen = cells.TextSet()
-        for account in sinty.AccountsManagerDefault().GetAccounts() {
+        const owner = self.Clone()
+        sinty.AccountsManagerDefault().GetAccounts().Each(fn(index i32, account sinty.Account) void capture(owner, seen) {
+            discard index
             const id = account.Id()
             discard seen.Add(strings.Copy(id))
-            const wanted = keepsFiles(account) && !self.ejected().Has(id)
-            const mounted = self.mounts().Has(id)
-            if wanted && !mounted { self.mountSoon(account) }
-            if !wanted && mounted { self.unmountAccount(id, false) }
-        }
+            const wanted = keepsFiles(account) && !owner.ejected().Has(id)
+            const mounted = owner.mounts().Has(id)
+            if wanted && !mounted { owner.mountSoon(account) }
+            if !wanted && mounted { owner.unmountAccount(id, false) }
+        })
         for id in self.mounts().Keys().Items() {
             if !seen.Has(id) { self.unmountAccount(id, true) }
         }
@@ -388,10 +390,12 @@ struct Controller implements cells.Handle<Controller> {
     /// Lists the mounts in the order of the accounts.
     fn Describe(self) appcore.Variant {
         const all = appcore.NewVariantBuilder("aa{sv}")
-        for account in sinty.AccountsManagerDefault().GetAccounts() {
-            const mounted = self.mountOf(account.Id())
+        const owner = self.Clone()
+        sinty.AccountsManagerDefault().GetAccounts().Each(fn(index i32, account sinty.Account) void capture(owner, all) {
+            discard index
+            const mounted = owner.mountOf(account.Id())
             if !mounted.IsNull() { all.AddValue(describeMount(account, mounted)) }
-        }
+        })
         all.End()
     }
 }

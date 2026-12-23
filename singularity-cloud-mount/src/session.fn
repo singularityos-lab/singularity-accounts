@@ -287,15 +287,19 @@ fn receive(native *u8) i32 {
     unsafe { return receiveNative(native) }
 }
 
-/// Mounts a file system and hands every question of the kernel to a function until it is unmounted.
-fn OpenSession(point String, name String, $asked fn($Request) void, $closed fn() void) Option<Session> {
+fn openPoint(point String, name String) *u8 {
     const where = texts.NewCText(point)
     const label = texts.NewCText(name)
-    var native = null<*u8>()
+    // SAFETY: both texts live across the call.
+    unsafe { return openNative(where.Pointer(), label.Pointer()) }
+}
+
+/// Mounts a file system and hands every question of the kernel to a function until it is unmounted.
+fn OpenSession(point String, name String, $asked fn($Request) void, $closed fn() void) Option<Session> {
+    const native = openPoint(point, name)
     var descriptor i32 = -1
-    // SAFETY: both texts live across the calls.
+    // SAFETY: the session is live from here on.
     unsafe {
-        native = openNative(where.Pointer(), label.Pointer())
         if native == null<*u8>() return .None
         descriptor = descriptorNative(native)
     }

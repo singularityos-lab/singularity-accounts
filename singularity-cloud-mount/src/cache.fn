@@ -323,7 +323,7 @@ struct ContentCache implements cells.Handle<ContentCache> {
         for e in entries.Items() {
             array.AddObjectElement(ContentCacheEntryToJson(e))
         }
-        const node = jsondoc.NewNode(jsondoc.NodeType.Array)
+        var node = jsondoc.NewNode(jsondoc.NodeType.Array)
         node.SetArray(array)
         self.Listings().Set(strings.Copy(dirKey), node.Clone())
         self.SaveSoon()
@@ -403,7 +403,7 @@ struct ContentCache implements cells.Handle<ContentCache> {
         const o = jsondoc.NewObject()
         o.SetIntMember("version", 1)
         o.SetArrayMember("records", array)
-        const node = jsondoc.NewNode(jsondoc.NodeType.Object)
+        var node = jsondoc.NewNode(jsondoc.NodeType.Object)
         node.SetObject(o)
         const gen = jsondoc.NewGenerator()
         gen.SetRoot(node)
@@ -413,7 +413,7 @@ struct ContentCache implements cells.Handle<ContentCache> {
             const entry = table.At(key)
             lo.SetMember(key, entry.Clone())
         }
-        const lnode = jsondoc.NewNode(jsondoc.NodeType.Object)
+        var lnode = jsondoc.NewNode(jsondoc.NodeType.Object)
         lnode.SetObject(lo)
         const lgen = jsondoc.NewGenerator()
         lgen.SetRoot(lnode)

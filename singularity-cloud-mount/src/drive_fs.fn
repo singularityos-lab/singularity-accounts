@@ -258,7 +258,7 @@ struct DriveFs implements cells.Handle<DriveFs> {
     fn addTransfers(self, count i32) void { self.cell.Edit(fn(&data driveFsData) void capture(count) { data.transfers += count }) }
 
     fn takeHandle(self) u64 {
-        self.cell.Edit(fn(&data driveFsData) u64 {
+        cells.Change<driveFsData, u64>(self.cell, fn(&data driveFsData) u64 {
             const taken = data.nextHandle + 0
             data.nextHandle += 1
             taken
@@ -317,7 +317,7 @@ struct DriveFs implements cells.Handle<DriveFs> {
 
     /// Unmounts the drive and keeps what is not uploaded yet for the next start.
     fn Stop(self) void {
-        const retrying = self.cell.Edit(fn(&data driveFsData) u32 {
+        const retrying = cells.Change<driveFsData, u32>(self.cell, fn(&data driveFsData) u32 {
             data.stop.Cancel()
             data.stopped = true
             const source = data.retrySource + 0
@@ -328,7 +328,7 @@ struct DriveFs implements cells.Handle<DriveFs> {
         const files = self.files()
         for file in files.Values().Items() { FileClose(file.fd()) }
         files.Clear()
-        const session = self.cell.Edit(fn(&data driveFsData) Option<Session> { replace data.session with .None })
+        const session = cells.Change<driveFsData, Option<Session>>(self.cell, fn(&data driveFsData) Option<Session> { replace data.session with .None })
         discard session
         self.Cache().Save()
     }
@@ -538,7 +538,10 @@ struct DriveFs implements cells.Handle<DriveFs> {
             return .Ok(true)
         }
         const entries = entryList()
-        for one in found { entries.Add(NamesApplyExport(one)) }
+        found.Each(fn(index i32, one services.CloudEntry) void capture(entries) {
+            discard index
+            entries.Add(NamesApplyExport(one))
+        })
         self.Cache().StoreListing(id, entries)
         self.mergeListing(folder, id, entries)
         folder.SetListedAt(values.MonotonicMicros())
@@ -635,7 +638,7 @@ struct DriveFs implements cells.Handle<DriveFs> {
             names.Add(listedName { name = child.Name() ino = child.Ino() mode = folderKind() if child.IsDir() else fileKind() })
         }
         const handle = self.takeHandle()
-        self.folders().Set(format.U64(handle), names)
+        self.folders().Set(format.U64(handle), $names)
         request.ReplyOpen(handle, false)
         .Ok(true)
     }
@@ -676,25 +679,31 @@ struct DriveFs implements cells.Handle<DriveFs> {
         self.addTransfers(1)
         self.updateStatus()
         const part = path + ".part"
-        const fetched = self.download(entry, part, path)
-        if fetched.IsOk() {
-            cache.Commit(key, versionOf(entry), localSize(path))
-            self.markOnline()
-        } else {
-            discard values.RemoveFile(part)
+        var failure Option<FsFault> = .None
+        match self.download(entry, part, path) {
+            Ok(_): {
+                cache.Commit(key, versionOf(entry), localSize(path))
+                self.markOnline()
+            }
+            Err(fault): {
+                discard values.RemoveFile(part)
+                failure = .Some(fault)
+            }
         }
         discard self.downloads().Unset(key)
         self.addTransfers(-1)
         gate.Open()
         self.updateStatus()
-        const done = fetched else fault {
-            if fault.Network {
-                self.markOffline()
-                if present return .Ok(path)
+        match failure {
+            Some(fault): {
+                if fault.Network {
+                    self.markOffline()
+                    if present return .Ok(path)
+                }
+                return .Err(fault)
             }
-            return .Err(fault)
+            None: {}
         }
-        discard done
         self.evict()
         .Ok(path)
     }
@@ -1241,7 +1250,7 @@ struct DriveFs implements cells.Handle<DriveFs> {
         const answer = onDrive<Result<services.CloudEntry, services.CloudError>>(
             self,
             fn(&drive services.CloudDrive) Result<services.CloudEntry, services.CloudError> capture($held, $folder, $label, $source, $token, $reporter) {
-                match held {
+                match copyEntry(held) {
                     Some(known): {
                         drive.Replace(known, source, token, fn(done i64, total i64) void capture(reporter) { reporter.Report(done, total) })
                     }
@@ -1269,9 +1278,10 @@ struct DriveFs implements cells.Handle<DriveFs> {
         const progress = self.progressOf(measured)
         const answer = self.sendFile(node.Entry(), parentId, NamesRemoteName(node.Name(), node.Entry()), cache.FilePath(node.CacheKey()), progress)
         progress.Close()
-        const ok = answer.IsOk()
+        var ok = false
         match answer {
             Ok(uploaded): {
+                ok = true
                 self.uploaded(node, withParent(uploaded, parentId))
                 self.markOnline()
                 self.invalidateQuota()
@@ -1422,7 +1432,7 @@ struct DriveFs implements cells.Handle<DriveFs> {
 
     /// Reads how full the drive is.
     fn RefreshQuota(self) void {
-        const running = self.cell.Edit(fn(&data driveFsData) bool {
+        const running = cells.Change<driveFsData, bool>(self.cell, fn(&data driveFsData) bool {
             const before = data.quotaRunning
             data.quotaRunning = true
             before
@@ -1506,7 +1516,8 @@ fn localSize(path String) i64 {
 }
 
 fn errnoOf(failed i64) i32 {
-    const code = i32.From(0 - failed) else { return codeInputOutput() }
+    const zero i64 = 0
+    const code = i32.From(zero - failed) else { return codeInputOutput() }
     code
 }
 
