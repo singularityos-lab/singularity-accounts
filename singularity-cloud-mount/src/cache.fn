@@ -7,6 +7,7 @@ import sinty.services
 import sinty.values
 import sit
 import sit.gio as gio
+import std.bytes
 import std.text as strings
 
 struct cacheRecordData {
@@ -532,7 +533,10 @@ fn ContentCacheEntryFromJson(o jsondoc.Object) services.CloudEntry {
 
 fn ContentCacheWriteAtomic(path String, data String) Result<bool, values.Fault> {
     const tmp = path + ".tmp"
-    const got = values.WriteFile(tmp, values.OctetsOfText(data)) else fault { return .Err(fault) }
+    match gio.FileSetContentsFull(tmp, bytes.FromText(data), 0, 384) {
+        Ok: {}
+        Err(problem): { return .Err(values.NewFault("GLib.FileError.FAILED", problem.Message)) }
+    }
     if values.RenameFile(tmp, path) != 0 {
         return .Err(values.NewFault("GLib.IOError.FAILED", "rename " + path))
     }
