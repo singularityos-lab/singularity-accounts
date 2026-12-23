@@ -643,7 +643,8 @@ struct DriveFs implements cells.Handle<DriveFs> {
     fn readFolder(self, request Request) Result<bool, FsFault> {
         const names = self.folders().Get(format.U64(request.Handle())) else { return .Err(FsError(codeBadDescriptor())) }
         request.BeginDir()
-        var index = i32.From(request.Offset()) else { return .Err(FsError(codeInvalid())) }
+        const start = i32.From(request.Offset()) else { return .Err(FsError(codeInvalid())) }
+        var index = start
         while index < names.Size() {
             const one = names.At(index)
             if !request.AddName(one.name, one.ino, one.mode, i64.From(index) + 1) break

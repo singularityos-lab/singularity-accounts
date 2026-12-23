@@ -334,7 +334,8 @@ struct MailProbe implements cells.Handle<MailProbe> {
             discard again
         }
         const command = if mechanism == "oauth2" { "AUTH XOAUTH2 " + bearerAnswer(user, secret) } else { "AUTH PLAIN " + plainAnswer(user, secret) }
-        var reply = self.SmtpCommand(command) else fault { return .Err(fault) }
+        const first = self.SmtpCommand(command) else fault { return .Err(fault) }
+        var reply = first
         if strings.StartsWith(reply, "334") {
             const last = self.SmtpCommand("") else fault { return .Err(fault) }
             reply = last
@@ -420,7 +421,8 @@ fn propfind(http HttpProbe, url String, authorization String, body String) Resul
 
 /// Asks a server which calendars and contacts it has.
 fn CheckDav(http HttpProbe, url String, authorization String) Result<DavHomes, values.Fault> {
-    var answer = propfind(http, url, authorization, propertiesBody()) else fault { return .Err(fault) }
+    const first = propfind(http, url, authorization, propertiesBody()) else fault { return .Err(fault) }
+    var answer = first
     if answer.Status() == 404 || answer.Status() == 405 {
         const known = appcore.ResolveUri(.Some(strings.Copy(url)), "/.well-known/caldav") else { strings.Copy(url) }
         const again = propfind(http, known, authorization, propertiesBody()) else fault { return .Err(fault) }
