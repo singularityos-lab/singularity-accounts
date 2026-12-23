@@ -15,8 +15,21 @@ enum ServiceEvent {
     AccountAdded(String)
     AccountRemoved(String)
     AccountChanged(String)
-    NeedsAttention(String, String)
-    SignInFinished(String, String, String)
+    NeedsAttention(AttentionNotice)
+    SignInFinished(SignInOutcome)
+}
+
+/// Why an account needs the person.
+struct AttentionNotice {
+    Account String
+    Reason String
+}
+
+/// How a browser sign-in ended: with an account, or with a problem.
+struct SignInOutcome {
+    Flow String
+    Account String
+    Problem String
 }
 
 /// A token for a server and for how many seconds it is good.
@@ -145,7 +158,7 @@ struct Service implements cells.Handle<Service> {
         if record.Attention() == reason return
         record.SetAttention(reason)
         self.saveQuietly()
-        self.tell(.NeedsAttention(record.IdValue(), strings.Copy(reason)))
+        self.tell(.NeedsAttention(AttentionNotice { Account = record.IdValue() Reason = strings.Copy(reason) }))
         self.tell(.AccountChanged(record.IdValue()))
     }
 
@@ -424,30 +437,26 @@ struct Service implements cells.Handle<Service> {
 
     fn flowFor(self, provider String, settings appcore.Variant, existing AccountRecord) Result<SignInFlow, values.Fault> {
         const known = if existing.IsNull() { "" } else { existing.Server() }
-        match provider {
-            "sinty": {
-                const issuer = NormalizeServer(settingOf(settings, "server", known))
-                if issuer == "" return .Err(kit.AccountsFault("INVALID", kit.Tr("Enter the address of your organization")))
-                const client = OAuthConfigDiscoverSinty(issuer) else fault { return .Err(fault) }
-                const flow = NewOAuthFlow(provider, client)
-                flow.SetAcr(settingOf(settings, "acr", ""))
-                return .Ok(flow.base.Clone())
-            }
-            "google" | "microsoft" | "spotify": {
-                const flow = NewOAuthFlow(provider, OAuthConfigLoad(provider))
-                if provider != "spotify" { flow.SetCapabilities(wantedCapabilities(provider, settings, existing)) }
-                return .Ok(flow.base.Clone())
-            }
-            "nextcloud": {
-                const server = NormalizeServer(settingOf(settings, "server", known))
-                if server == "" return .Err(kit.AccountsFault("INVALID", kit.Tr("Enter the server address")))
-                const trusting = settingOf(settings, "accept-invalid-tls", "") == "true" || (!existing.IsNull() && existing.Endpoint("tls-accept-invalid", "") == "true")
-                return .Ok(NewNextcloudFlow(server, trusting).base.Clone())
-            }
-            _: {
-                return .Err(kit.AccountsFault("INVALID", i18n.Fill1(kit.Tr("Accounts of type %s do not sign in through the browser"), provider)))
-            }
+        if provider == "sinty" {
+            const issuer = NormalizeServer(settingOf(settings, "server", known))
+            if issuer == "" return .Err(kit.AccountsFault("INVALID", kit.Tr("Enter the address of your organization")))
+            const client = OAuthConfigDiscoverSinty(issuer) else fault { return .Err(fault) }
+            const flow = NewOAuthFlow(provider, client)
+            flow.SetAcr(settingOf(settings, "acr", ""))
+            return .Ok(flow.base.Clone())
         }
+        if provider == "google" || provider == "microsoft" || provider == "spotify" {
+            const flow = NewOAuthFlow(provider, OAuthConfigLoad(provider))
+            if provider != "spotify" { flow.SetCapabilities(wantedCapabilities(provider, settings, existing)) }
+            return .Ok(flow.base.Clone())
+        }
+        if provider == "nextcloud" {
+            const server = NormalizeServer(settingOf(settings, "server", known))
+            if server == "" return .Err(kit.AccountsFault("INVALID", kit.Tr("Enter the server address")))
+            const trusting = settingOf(settings, "accept-invalid-tls", "") == "true" || (!existing.IsNull() && existing.Endpoint("tls-accept-invalid", "") == "true")
+            return .Ok(NewNextcloudFlow(server, trusting).base.Clone())
+        }
+        return .Err(kit.AccountsFault("INVALID", i18n.Fill1(kit.Tr("Accounts of type %s do not sign in through the browser"), provider)))
     }
 
     fn BeginSignIn(self, provider String, settings appcore.Variant) Result<StartedSignIn, values.Fault> {
@@ -507,14 +516,14 @@ struct Service implements cells.Handle<Service> {
     fn completeFlow(self, flow SignInFlow, result SignInResult, problem String) void {
         self.touch()
         if result.IsNull() {
-            self.tell(.SignInFinished(flow.IdValue(), "", if problem != "" { strings.Copy(problem) } else { kit.Tr("The sign-in failed.") }))
+            self.tell(.SignInFinished(SignInOutcome { Flow = flow.IdValue() Account = "" Problem = if problem != "" { strings.Copy(problem) } else { kit.Tr("The sign-in failed.") } }))
             return
         }
         const id = self.finishFlow(flow, result) else fault {
-            self.tell(.SignInFinished(flow.IdValue(), "", strings.Copy(fault.Message)))
+            self.tell(.SignInFinished(SignInOutcome { Flow = flow.IdValue() Account = "" Problem = strings.Copy(fault.Message) }))
             return
         }
-        self.tell(.SignInFinished(flow.IdValue(), id, ""))
+        self.tell(.SignInFinished(SignInOutcome { Flow = flow.IdValue() Account = id Problem = "" }))
     }
 
     fn finishFlow(self, flow SignInFlow, result SignInResult) Result<String, values.Fault> {
@@ -685,13 +694,12 @@ fn settingOf(settings appcore.Variant, name String, fallback String) String {
     if settings.IsNull() return strings.Copy(fallback)
     const value = settings.LookupValue(name, "")
     if value.IsNull() return strings.Copy(fallback)
-    match value.GetTypeString() {
-        "s": cells.Strip(value.GetString())
-        "b": if value.GetBoolean() { "true" } else { "false" }
-        "i": format.I32(value.GetInt32())
-        "u": format.U32(value.GetUint32())
-        _: strings.Copy(fallback)
-    }
+    const chosen = value.GetTypeString()
+    if chosen == "s" return cells.Strip(value.GetString())
+    if chosen == "b" return if value.GetBoolean() { "true" } else { "false" }
+    if chosen == "i" return format.I32(value.GetInt32())
+    if chosen == "u" return format.U32(value.GetUint32())
+    strings.Copy(fallback)
 }
 
 fn applyOrganization(record AccountRecord, client OAuthClient, created bool) void {

@@ -29,7 +29,7 @@ fn watchIdle(accounts Service, limit i64, $quit fn() void) void {
     const ended = last.Clone()
     accounts.OnEvent(fn(event ServiceEvent) void capture($ended) {
         match event {
-            SignInFinished(_, _, _): ended.Set(values.MonotonicMicros())
+            SignInFinished(_outcome): ended.Set(values.MonotonicMicros())
             _: {}
         }
     })

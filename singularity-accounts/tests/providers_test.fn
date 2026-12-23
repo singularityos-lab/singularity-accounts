@@ -129,33 +129,35 @@ fn mediaServer() appcore.HttpServer {
     const server = appcore.NewHttpServer("mock")
     server.AddHandler("/", fn(message appcore.ServerMessage, path String, query cells.Map<String, String>) void {
         const authorization = cells.OrEmpty(message.GetRequestHeaders().GetOne("Authorization"))
-        match path {
-            "/Users/AuthenticateByName": {
-                const known = strings.Contains(message.GetRequestBody().Text(), "\"Pw\":\"good\"")
-                const named = strings.Contains(cells.OrEmpty(message.GetRequestHeaders().GetOne("X-Emby-Authorization")), "Client=\"Singularity\"")
-                if known && named { respondJson(message, 200, "{\"User\":{\"Id\":\"u-42\",\"Name\":\"Alice\"},\"AccessToken\":\"tok\",\"ServerId\":\"srv\"}") } else { respondJson(message, 401, "") }
-            }
-            "/rest/ping.view": {
-                const expected = md5("good" + cells.OrEmpty(query.Get("s")))
-                const known = cells.OrEmpty(query.Get("t")) == expected && cells.OrEmpty(query.Get("u")) == "alice"
-                respondJson(message, 200, if known {
-                    "{\"subsonic-response\":{\"status\":\"ok\",\"version\":\"1.16.1\",\"type\":\"navidrome\",\"openSubsonic\":true}}"
-                } else {
-                    "{\"subsonic-response\":{\"status\":\"failed\",\"error\":{\"code\":40,\"message\":\"Wrong username or password\"}}}"
-                })
-            }
-            "/1/validate-token": {
-                respondJson(message, 200, if authorization == "Token good" {
-                    "{\"code\":200,\"message\":\"Token valid.\",\"valid\":true,\"user_name\":\"alice\"}"
-                } else {
-                    "{\"code\":200,\"message\":\"Token invalid.\",\"valid\":false}"
-                })
-            }
-            "/v1/me": {
-                if authorization == "Bearer at" { respondJson(message, 200, "{\"id\":\"spotuser\",\"display_name\":\"Spot User\",\"product\":\"premium\"}") } else { respondJson(message, 401, "") }
-            }
-            _: { respondJson(message, 404, "") }
+        if path == "/Users/AuthenticateByName" {
+            const known = strings.Contains(message.GetRequestBody().Text(), "\"Pw\":\"good\"")
+            const named = strings.Contains(cells.OrEmpty(message.GetRequestHeaders().GetOne("X-Emby-Authorization")), "Client=\"Singularity\"")
+            if known && named { respondJson(message, 200, "{\"User\":{\"Id\":\"u-42\",\"Name\":\"Alice\"},\"AccessToken\":\"tok\",\"ServerId\":\"srv\"}") } else { respondJson(message, 401, "") }
+            return
         }
+        if path == "/rest/ping.view" {
+            const expected = md5("good" + cells.OrEmpty(query.Get("s")))
+            const known = cells.OrEmpty(query.Get("t")) == expected && cells.OrEmpty(query.Get("u")) == "alice"
+            respondJson(message, 200, if known {
+                "{\"subsonic-response\":{\"status\":\"ok\",\"version\":\"1.16.1\",\"type\":\"navidrome\",\"openSubsonic\":true}}"
+            } else {
+                "{\"subsonic-response\":{\"status\":\"failed\",\"error\":{\"code\":40,\"message\":\"Wrong username or password\"}}}"
+            })
+            return
+        }
+        if path == "/1/validate-token" {
+            respondJson(message, 200, if authorization == "Token good" {
+                "{\"code\":200,\"message\":\"Token valid.\",\"valid\":true,\"user_name\":\"alice\"}"
+            } else {
+                "{\"code\":200,\"message\":\"Token invalid.\",\"valid\":false}"
+            })
+            return
+        }
+        if path == "/v1/me" {
+            if authorization == "Bearer at" { respondJson(message, 200, "{\"id\":\"spotuser\",\"display_name\":\"Spot User\",\"product\":\"premium\"}") } else { respondJson(message, 401, "") }
+            return
+        }
+        respondJson(message, 404, "")
     })
     discard accepted<bool>(server.ListenLocal(0, false))
     server

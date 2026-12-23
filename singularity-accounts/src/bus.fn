@@ -71,36 +71,34 @@ fn nothing(result Result<bool, values.Fault>) Result<sinty.Variant, values.Fault
 fn Answer(accounts Service, method String, given appcore.Variant) Result<sinty.Variant, values.Fault> {
     const first = textAt(given, 0)
     const second = textAt(given, 1)
-    match method {
-        "ListAccounts": { return .Ok(answerWith([dictionaries(accounts.ListAccounts())])) }
-        "ListProviders": { return .Ok(answerWith([dictionaries(accounts.ListProviders())])) }
-        "GetAccessToken": {
-            const token = accounts.GetAccessToken(first, second, given.GetChildValue(2).GetBoolean()) else fault { return .Err(fault) }
-            return .Ok(answerWith([appcore.VariantString(token.Token), appcore.VariantInt32(token.ExpiresIn)]))
-        }
-        "GetCredentials": {
-            const found = accounts.GetCredentials(first, second) else fault { return .Err(fault) }
-            return .Ok(answerWith([appcore.VariantString(found.Username), appcore.VariantString(found.Secret), appcore.VariantString(found.Mechanism)]))
-        }
-        "SetCapabilityEnabled": { return nothing(accounts.SetCapabilityEnabled(first, second, given.GetChildValue(2).GetBoolean())) }
-        "SetDisplayName": { return nothing(accounts.SetDisplayName(first, second)) }
-        "RemoveAccount": { return nothing(accounts.RemoveAccount(first)) }
-        "AddAccount": {
-            const id = accounts.AddAccount(first, given.GetChildValue(1), textAt(given, 2)) else fault { return .Err(fault) }
-            return .Ok(answerWith([appcore.VariantString(id)]))
-        }
-        "UpdatePassword": { return nothing(accounts.UpdatePassword(first, second)) }
-        "BeginSignIn": {
-            const started = accounts.BeginSignIn(first, given.GetChildValue(1)) else fault { return .Err(fault) }
-            return .Ok(answerWith([appcore.VariantString(started.FlowId), appcore.VariantString(started.Url)]))
-        }
-        "GetSignInHelper": { return .Ok(answerWith([appcore.VariantString(accounts.GetSignInHelper())])) }
-        "CompleteSignIn": { return nothing(accounts.CompleteSignIn(first, second)) }
-        "CancelSignIn": { return nothing(accounts.CancelSignIn(first)) }
-        "ReportProblem": { return nothing(accounts.ReportProblem(first, second, textAt(given, 2))) }
-        "SetOauthClient": { return nothing(accounts.SetOauthClient(first, second, textAt(given, 2))) }
-        _: { return .Err(values.NewFault(sinty.BusErrorUnknownMethod(), "Unknown method " + method)) }
+    if method == "ListAccounts" { return .Ok(answerWith([dictionaries(accounts.ListAccounts())])) }
+    if method == "ListProviders" { return .Ok(answerWith([dictionaries(accounts.ListProviders())])) }
+    if method == "GetAccessToken" {
+        const token = accounts.GetAccessToken(first, second, given.GetChildValue(2).GetBoolean()) else fault { return .Err(fault) }
+        return .Ok(answerWith([appcore.VariantString(token.Token), appcore.VariantInt32(token.ExpiresIn)]))
     }
+    if method == "GetCredentials" {
+        const found = accounts.GetCredentials(first, second) else fault { return .Err(fault) }
+        return .Ok(answerWith([appcore.VariantString(found.Username), appcore.VariantString(found.Secret), appcore.VariantString(found.Mechanism)]))
+    }
+    if method == "SetCapabilityEnabled" { return nothing(accounts.SetCapabilityEnabled(first, second, given.GetChildValue(2).GetBoolean())) }
+    if method == "SetDisplayName" { return nothing(accounts.SetDisplayName(first, second)) }
+    if method == "RemoveAccount" { return nothing(accounts.RemoveAccount(first)) }
+    if method == "AddAccount" {
+        const id = accounts.AddAccount(first, given.GetChildValue(1), textAt(given, 2)) else fault { return .Err(fault) }
+        return .Ok(answerWith([appcore.VariantString(id)]))
+    }
+    if method == "UpdatePassword" { return nothing(accounts.UpdatePassword(first, second)) }
+    if method == "BeginSignIn" {
+        const started = accounts.BeginSignIn(first, given.GetChildValue(1)) else fault { return .Err(fault) }
+        return .Ok(answerWith([appcore.VariantString(started.FlowId), appcore.VariantString(started.Url)]))
+    }
+    if method == "GetSignInHelper" { return .Ok(answerWith([appcore.VariantString(accounts.GetSignInHelper())])) }
+    if method == "CompleteSignIn" { return nothing(accounts.CompleteSignIn(first, second)) }
+    if method == "CancelSignIn" { return nothing(accounts.CancelSignIn(first)) }
+    if method == "ReportProblem" { return nothing(accounts.ReportProblem(first, second, textAt(given, 2))) }
+    if method == "SetOauthClient" { return nothing(accounts.SetOauthClient(first, second, textAt(given, 2))) }
+    return .Err(values.NewFault(sinty.BusErrorUnknownMethod(), "Unknown method " + method))
 }
 
 fn textAt(given appcore.Variant, index i32) String {
@@ -129,8 +127,8 @@ fn sendEvent(bus sinty.Bus, event ServiceEvent) void {
         AccountAdded(id): sendSignal(bus, "AccountAdded", [appcore.VariantString(id)])
         AccountRemoved(id): sendSignal(bus, "AccountRemoved", [appcore.VariantString(id)])
         AccountChanged(id): sendSignal(bus, "AccountChanged", [appcore.VariantString(id)])
-        NeedsAttention(id, reason): sendSignal(bus, "NeedsAttention", [appcore.VariantString(id), appcore.VariantString(reason)])
-        SignInFinished(flow, id, problem): sendSignal(bus, "SignInFinished", [appcore.VariantString(flow), appcore.VariantString(id), appcore.VariantString(problem)])
+        NeedsAttention(notice): sendSignal(bus, "NeedsAttention", [appcore.VariantString(notice.Account), appcore.VariantString(notice.Reason)])
+        SignInFinished(outcome): sendSignal(bus, "SignInFinished", [appcore.VariantString(outcome.Flow), appcore.VariantString(outcome.Account), appcore.VariantString(outcome.Problem)])
     }
 }
 

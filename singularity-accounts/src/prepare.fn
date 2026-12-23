@@ -39,15 +39,13 @@ fn PrepareAccount(provider String, settings appcore.Variant, secret String) Resu
 }
 
 fn prepareFor(provider String, record AccountRecord, settings appcore.Variant, secret String) Result<bool, values.Fault> {
-    match provider {
-        "imap" | "proton" | "google" | "exchange": prepareMail(provider, record, settings, secret)
-        "caldav": prepareDav(record, settings, secret)
-        "webdav": prepareWebdav(record, settings, secret)
-        "nextcloud" | "owncloud": prepareCloud(record, settings, secret)
-        "jellyfin" | "subsonic": prepareMedia(provider, record, settings, secret)
-        "listenbrainz": prepareListens(record, settings, secret)
-        _: .Err(invalid(i18n.Fill1(kit.Tr("Unknown account type %s"), provider)))
-    }
+    if provider == "imap" || provider == "proton" || provider == "google" || provider == "exchange" return prepareMail(provider, record, settings, secret)
+    if provider == "caldav" return prepareDav(record, settings, secret)
+    if provider == "webdav" return prepareWebdav(record, settings, secret)
+    if provider == "nextcloud" || provider == "owncloud" return prepareCloud(record, settings, secret)
+    if provider == "jellyfin" || provider == "subsonic" return prepareMedia(provider, record, settings, secret)
+    if provider == "listenbrainz" return prepareListens(record, settings, secret)
+    .Err(invalid(i18n.Fill1(kit.Tr("Unknown account type %s"), provider)))
 }
 
 /// How a mail server is reached.

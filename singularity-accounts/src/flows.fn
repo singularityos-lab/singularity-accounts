@@ -315,21 +315,29 @@ struct OAuthFlow implements cells.Handle<OAuthFlow> {
         p.Set("state", self.State())
         p.Set("code_challenge", ChallengeOf(self.Verifier()))
         p.Set("code_challenge_method", "S256")
-        match self.base.Provider() {
-            "google": {
-                p.Set("access_type", "offline")
-                p.Set("prompt", "consent")
-                p.Set("include_granted_scopes", "true")
-            }
-            "spotify": p.Set("show_dialog", "true")
-            "sinty": { if self.Acr() != "" { p.Set("acr_values", self.Acr()) } }
-            _: {
-                p.Set("response_mode", "query")
-                p.Set("prompt", "select_account")
-            }
-        }
+        self.addProviderParameters(p)
         sb.Append(TokenClientForm(p))
         return sb.Text()
+    }
+
+    fn addProviderParameters(self, p cells.Map<String, String>) void {
+        const provider = self.base.Provider()
+        if provider == "google" {
+            p.Set("access_type", "offline")
+            p.Set("prompt", "consent")
+            p.Set("include_granted_scopes", "true")
+            return
+        }
+        if provider == "spotify" {
+            p.Set("show_dialog", "true")
+            return
+        }
+        if provider == "sinty" {
+            if self.Acr() != "" { p.Set("acr_values", self.Acr()) }
+            return
+        }
+        p.Set("response_mode", "query")
+        p.Set("prompt", "select_account")
     }
 
     fn Start(self) Result<String, values.Fault> {
@@ -354,11 +362,7 @@ struct OAuthFlow implements cells.Handle<OAuthFlow> {
         var port u32 = 0
         for address in server.GetUris().Items() { port = values.UintOfI32(address.GetPort()) }
         if fixedPort == 0 { discard server.ListenLocal(portOf(port), true) }
-        self.SetRedirectUri(match provider {
-            "microsoft": "http://localhost:" + format.U32(port) + "/"
-            "spotify": SpotifyRedirect(port)
-            _: "http://127.0.0.1:" + format.U32(port) + "/"
-        })
+        self.SetRedirectUri(redirectFor(provider, port))
         self.base.ArmTimeout(600)
         return .Ok(self.BuildAuthorizeUrl())
     }
@@ -602,4 +606,10 @@ fn NewNextcloudFlow(server String, acceptInvalid bool) NextcloudFlow {
     made.SetServer(strings.Copy(server))
     made.SetAcceptInvalid(acceptInvalid)
     made
+}
+
+fn redirectFor(provider String, port u32) String {
+    if provider == "microsoft" return "http://localhost:" + format.U32(port) + "/"
+    if provider == "spotify" return SpotifyRedirect(port)
+    "http://127.0.0.1:" + format.U32(port) + "/"
 }

@@ -537,26 +537,24 @@ fn textAt(given appcore.Variant, index i32) String {
 
 /// Runs one call of the bus and gives its results.
 fn Answer(controller Controller, method String, given appcore.Variant) Result<sinty.Variant, values.Fault> {
-    match method {
-        "ListMounts": { return .Ok(answerWith([controller.Describe()])) }
-        "Mount": { return nothing(controller.Mount(textAt(given, 0))) }
-        "Unmount": { return nothing(controller.Unmount(textAt(given, 0))) }
-        "SetKeepOffline": {
-            const list = given.GetChildValue(0)
-            const paths = cells.Texts()
-            var index i32 = 0
-            while index < list.NChildren() {
-                paths.Add(textAt(list, index))
-                index += 1
-            }
-            return nothing(controller.SetKeepOffline(paths, given.GetChildValue(1).GetBoolean()))
+    if method == "ListMounts" { return .Ok(answerWith([controller.Describe()])) }
+    if method == "Mount" { return nothing(controller.Mount(textAt(given, 0))) }
+    if method == "Unmount" { return nothing(controller.Unmount(textAt(given, 0))) }
+    if method == "SetKeepOffline" {
+        const list = given.GetChildValue(0)
+        const paths = cells.Texts()
+        var index i32 = 0
+        while index < list.NChildren() {
+            paths.Add(textAt(list, index))
+            index += 1
         }
-        "GetLink": {
-            const url = controller.GetLink(textAt(given, 0)) else fault { return .Err(fault) }
-            return .Ok(answerWith([appcore.VariantString(url)]))
-        }
-        _: { return .Err(values.NewFault(sinty.BusErrorUnknownMethod(), "Unknown method " + method)) }
+        return nothing(controller.SetKeepOffline(paths, given.GetChildValue(1).GetBoolean()))
     }
+    if method == "GetLink" {
+        const url = controller.GetLink(textAt(given, 0)) else fault { return .Err(fault) }
+        return .Ok(answerWith([appcore.VariantString(url)]))
+    }
+    return .Err(values.NewFault(sinty.BusErrorUnknownMethod(), "Unknown method " + method))
 }
 
 /// Puts the service on the bus.
