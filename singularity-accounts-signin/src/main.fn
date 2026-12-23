@@ -1,0 +1,117 @@
+package main
+
+import accountskit as kit
+import sinty
+import sinty.cells
+import sinty.i18n
+import sinty.values
+import std.io
+import std.text
+import texts
+
+fn appId() String { "dev.sinty.AccountsSignIn" }
+
+fn cancelCode() u64 { 1 }
+
+/// The program shows one window for one sign-in.
+struct signInProgram implements sinty.AppState<signInProgram> {
+    host sinty.AppHost
+    request SignInRequest
+    outcome values.Var<SignInOutcome>
+    window Option<SignInWindow>
+
+    fn Startup(&self, host sinty.AppHost) void { discard host }
+
+    fn CommandLine(&self, arguments texts.List, directory String) Option<sinty.StartupRequest> {
+        discard arguments
+        discard directory
+        .Some(sinty.NewStartupRequest(.Activate, texts.NewList(), ""))
+    }
+
+    fn BuildPlan(&self, $request sinty.StartupRequest) sinty.StartupPlan<signInProgram> {
+        if sinty.IsServiceRequest(request) return sinty.ServicePlan<signInProgram>("accounts-signin-1")
+        sinty.SingleTaskPlan<signInProgram>("accounts-signin-1", "window", .Shell, fn(&program signInProgram, context sinty.StartupContext) Result<void, sinty.StartupError> {
+            program.show()
+            context.SetWindow(program.host.Application.Native.GetActiveWindow())
+            .Ok
+        })
+    }
+
+    fn HandleRequest(&self, $request sinty.StartupRequest) void {
+        discard request
+        self.show()
+    }
+
+    fn show(&self) void {
+        const window = NewSignInWindow(self.host, self.request, self.outcome, cancelCode())
+        window.Present()
+        self.window = .Some(window.Clone())
+    }
+
+    fn Message(&self, code u64, $item Option<sinty.EventItem>) void {
+        discard item
+        if code != cancelCode() return
+        match self.window {
+            Some(window): window.CancelAndClose()
+            None: {}
+        }
+    }
+
+    fn HasMigration(self) bool { false }
+
+    fn SaveModel(&self) sinty.Variant { sinty.VariantTuple0() }
+
+    fn RestoreModel(&self, model sinty.Variant) Result<void, sinty.MigrationError> {
+        discard model
+        .Ok
+    }
+}
+
+fn signInOptions() sinty.AppOptions {
+    var options = sinty.NewAppOptions("singularity-accounts-signin")
+    options.Add("flow", "", "Sign-in flow identifier", "ID")
+    options.Add("url", "", "Sign-in page address", "URL")
+    options.Add("provider-name", "", "Provider name", "NAME")
+    options.Add("provider-icon", "", "Provider icon name", "ICON")
+    options
+}
+
+/// Reads the command line; without an address there is nothing to open.
+fn RequestOf(args [String]) Option<SignInRequest> {
+    var arguments = texts.NewList()
+    arguments.Append("singularity-accounts-signin")
+    for argument in args { arguments.Append(text.Copy(argument)) }
+    const parsed = signInOptions().Parse(arguments) else { return .None }
+    const url = cells.OrEmpty(parsed.Value("url"))
+    if url == "" return .None
+    const name = cells.OrEmpty(parsed.Value("provider-name"))
+    const icon = cells.OrEmpty(parsed.Value("provider-icon"))
+    .Some(SignInRequest {
+        FlowId = cells.OrEmpty(parsed.Value("flow"))
+        Url = url
+        ProviderName = if name != "" { name } else { kit.Tr("Your Account") }
+        ProviderIcon = if icon != "" { icon } else { "singularity-account-generic" }
+    })
+}
+
+fn main(args [String]) i32 {
+    i18n.SetLocale("singularity-accounts", i18n.ProgramLocaleDirectory())
+    match signInOptions().Settle(args) {
+        Some(status): { return status }
+        None: {}
+    }
+    const request = RequestOf(args) else {
+        discard io.WriteStderrText("usage: singularity-accounts-signin [--flow ID] --url URL --provider-name NAME\n")
+        return 2
+    }
+    const outcome = values.NewVar<SignInOutcome>(.Usual, fn(value SignInOutcome) SignInOutcome { value })
+    const told = outcome.Clone()
+    const status = sinty.RunApp<signInProgram>(appId(), "singularity-accounts-signin", kit.Tr("Online Accounts"), false, args, fn(host sinty.AppHost) signInProgram capture($request, $told) {
+        signInProgram { host = host request = request.Clone() outcome = told.Clone() window = .None }
+    })
+    match outcome.Get() {
+        Usual: status
+        Cancelled: 1
+        Browser: 3
+    }
+}

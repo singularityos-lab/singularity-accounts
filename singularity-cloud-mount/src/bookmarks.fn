@@ -1,0 +1,74 @@
+package main
+
+import sinty.cells
+import sinty.values
+import sit.gio as gio
+import std.text as strings
+
+/// The bookmarks that file choosers show.
+fn BookmarksFile() String { values.JoinPath([values.UserConfigDirectory(), "gtk-3.0", "bookmarks"]) }
+
+fn bookmarkLines() cells.List<String> {
+    const lines = cells.Texts()
+    const data = values.ReadFile(BookmarksFile()) else problem {
+        discard problem
+        return lines
+    }
+    for line in cells.Split(data.Text(), "\n", 0).Items() {
+        if cells.Strip(line) != "" { lines.Add(strings.Copy(line)) }
+    }
+    lines
+}
+
+fn writeBookmarks(lines cells.List<String>) void {
+    discard gio.MkdirWithParents(values.DirectoryName(BookmarksFile()), 448)
+    const data = cells.Join("\n", lines.Copy()) + "\n" if lines.Size() > 0 else ""
+    const written = values.WriteFile(BookmarksFile(), values.OctetsOfText(data)) else problem {
+        values.Warn("cannot update the bookmarks: " + problem.Message)
+        return
+    }
+    discard written
+}
+
+fn bookmarkPath(line String) Option<String> { gio.FileUriPath(cells.Split(line, " ", 2).At(0)) }
+
+fn bookmarkLeadsTo(line String, path String) bool {
+    match bookmarkPath(line) {
+        Some(found): found == path
+        None: false
+    }
+}
+
+/// Adds a folder unless it is there already.
+fn BookmarksAdd(path String, label String) void {
+    const lines = bookmarkLines()
+    for line in lines.Items() {
+        if bookmarkLeadsTo(line, path) return
+    }
+    const uri = gio.FilePathUri(path) else { return }
+    lines.Add(uri + " " + label)
+    writeBookmarks(lines)
+}
+
+fn BookmarksRemove(path String) void {
+    const lines = bookmarkLines()
+    const kept = cells.Texts()
+    for line in lines.Items() {
+        if !bookmarkLeadsTo(line, path) { kept.Add(strings.Copy(line)) }
+    }
+    if kept.Size() != lines.Size() { writeBookmarks(kept) }
+}
+
+/// Removes the bookmarks right below a folder that lead nowhere.
+fn BookmarksPrune(linkBase String) void {
+    const lines = bookmarkLines()
+    const kept = cells.Texts()
+    for line in lines.Items() {
+        const gone = match bookmarkPath(line) {
+            Some(path): values.DirectoryName(path) == linkBase && !values.FileExists(path)
+            None: false
+        }
+        if !gone { kept.Add(strings.Copy(line)) }
+    }
+    if kept.Size() != lines.Size() { writeBookmarks(kept) }
+}

@@ -1,0 +1,359 @@
+package main
+
+import sinty.appcore
+import sinty.cells
+import sinty.jsondoc
+import sinty.values
+import sit.gio as gio
+import std.bytes
+import std.text as strings
+
+struct accountRecordData {
+    endpoints cells.Map<String, String>
+    id String
+    provider String
+    displayName String
+    identity String
+    server String
+    auth String
+    attention String
+    created i64
+    capabilities cells.List<String>
+    enabled cells.List<String>
+}
+
+struct AccountRecord implements cells.Handle<AccountRecord> {
+    cell cells.Cell<accountRecordData>
+
+    fn Clone(self) AccountRecord { AccountRecord { cell = self.cell.Clone() } }
+
+    fn Same(self, other AccountRecord) bool { self.cell.Same(other.cell) }
+
+    fn IsNull(self) bool { self.cell.IsNull() }
+
+    fn Endpoints(self) cells.Map<String, String> { cells.Read(self.cell, fn(data accountRecordData) cells.Map<String, String> { data.endpoints.Clone() }) }
+
+    fn SetEndpoints(self, value cells.Map<String, String>) void { self.cell.Edit(fn(&data accountRecordData) void capture(value) { data.endpoints = value.Clone() }) }
+
+    fn IdValue(self) String { cells.Read(self.cell, fn(data accountRecordData) String { strings.Copy(data.id) }) }
+
+    fn SetIdValue(self, value String) void { self.cell.Edit(fn(&data accountRecordData) void capture(value) { data.id = strings.Copy(value) }) }
+
+    fn Provider(self) String { cells.Read(self.cell, fn(data accountRecordData) String { strings.Copy(data.provider) }) }
+
+    fn SetProvider(self, value String) void { self.cell.Edit(fn(&data accountRecordData) void capture(value) { data.provider = strings.Copy(value) }) }
+
+    fn DisplayName(self) String { cells.Read(self.cell, fn(data accountRecordData) String { strings.Copy(data.displayName) }) }
+
+    fn SetDisplayName(self, value String) void { self.cell.Edit(fn(&data accountRecordData) void capture(value) { data.displayName = strings.Copy(value) }) }
+
+    fn Identity(self) String { cells.Read(self.cell, fn(data accountRecordData) String { strings.Copy(data.identity) }) }
+
+    fn SetIdentity(self, value String) void { self.cell.Edit(fn(&data accountRecordData) void capture(value) { data.identity = strings.Copy(value) }) }
+
+    fn Server(self) String { cells.Read(self.cell, fn(data accountRecordData) String { strings.Copy(data.server) }) }
+
+    fn SetServer(self, value String) void { self.cell.Edit(fn(&data accountRecordData) void capture(value) { data.server = strings.Copy(value) }) }
+
+    fn Auth(self) String { cells.Read(self.cell, fn(data accountRecordData) String { strings.Copy(data.auth) }) }
+
+    fn SetAuth(self, value String) void { self.cell.Edit(fn(&data accountRecordData) void capture(value) { data.auth = strings.Copy(value) }) }
+
+    fn Attention(self) String { cells.Read(self.cell, fn(data accountRecordData) String { strings.Copy(data.attention) }) }
+
+    fn SetAttention(self, value String) void { self.cell.Edit(fn(&data accountRecordData) void capture(value) { data.attention = strings.Copy(value) }) }
+
+    fn Created(self) i64 { cells.Read(self.cell, fn(data accountRecordData) i64 { data.created }) }
+
+    fn SetCreated(self, value i64) void { self.cell.Edit(fn(&data accountRecordData) void capture(value) { data.created = value }) }
+
+    fn Capabilities(self) cells.List<String> { cells.Read(self.cell, fn(data accountRecordData) cells.List<String> { data.capabilities.Clone() }) }
+
+    fn SetCapabilities(self, value cells.List<String>) void { self.cell.Edit(fn(&data accountRecordData) void capture(value) { data.capabilities = value.Clone() }) }
+
+    fn Enabled(self) cells.List<String> { cells.Read(self.cell, fn(data accountRecordData) cells.List<String> { data.enabled.Clone() }) }
+
+    fn SetEnabled(self, value cells.List<String>) void { self.cell.Edit(fn(&data accountRecordData) void capture(value) { data.enabled = value.Clone() }) }
+
+    fn HasCapability(self, cap String) bool {
+        return self.Capabilities().Contains(cap)
+    }
+
+    fn Endpoint(self, key String, fallback String) String {
+        cells.Or(self.Endpoints().Get(key), fallback)
+    }
+
+    fn EnableCapability(self, cap String, on bool) void {
+        var result = cells.Texts()
+        for c in self.Capabilities().Items() {
+            const keep = on if c == cap else self.Enabled().Contains(c)
+            if keep {
+                result.Add(strings.Copy(c))
+            }
+        }
+        self.SetEnabled(result.Clone())
+    }
+
+    fn ToVariant(self, info ProviderInfo) cells.Map<String, appcore.Variant> {
+        const t = cells.TextMap<appcore.Variant>(fn(value appcore.Variant) appcore.Variant { value.Clone() })
+        t.Set("id", appcore.VariantString(self.IdValue()))
+        t.Set("provider", appcore.VariantString(self.Provider()))
+        t.Set("provider-name", appcore.VariantString(if !info.IsNull() { info.Name() } else { self.Provider() }))
+        t.Set("display-name", appcore.VariantString(if self.DisplayName() != "" { self.DisplayName() } else { self.Identity() }))
+        t.Set("identity", appcore.VariantString(self.Identity()))
+        t.Set("icon", appcore.VariantString(if !info.IsNull() { info.Icon() } else { "singularity-account-generic" }))
+        t.Set("auth", appcore.VariantString(self.Auth()))
+        t.Set("attention", appcore.VariantString(self.Attention()))
+        t.Set("server", appcore.VariantString(self.Server()))
+        t.Set("created", appcore.VariantInt64(self.Created()))
+        t.Set("capabilities", appcore.VariantStrv(self.Capabilities()))
+        t.Set("enabled", appcore.VariantStrv(self.Enabled()))
+        const b = appcore.NewVariantBuilder("a{ss}")
+        const table = self.Endpoints()
+        for key in table.Keys().Items() {
+            const entry = table.At(key)
+            b.AddEntry(appcore.VariantString(key), appcore.VariantString(entry))
+        }
+        t.Set("endpoints", b.End())
+        return t
+    }
+
+    fn ToJson(self) jsondoc.Node {
+        const b = jsondoc.NewBuilder()
+        b.BeginObject()
+        b.SetMemberName("id")
+        b.AddStringValue(self.IdValue())
+        b.SetMemberName("provider")
+        b.AddStringValue(self.Provider())
+        b.SetMemberName("display-name")
+        b.AddStringValue(self.DisplayName())
+        b.SetMemberName("identity")
+        b.AddStringValue(self.Identity())
+        b.SetMemberName("server")
+        b.AddStringValue(self.Server())
+        b.SetMemberName("auth")
+        b.AddStringValue(self.Auth())
+        b.SetMemberName("attention")
+        b.AddStringValue(self.Attention())
+        b.SetMemberName("created")
+        b.AddIntValue(self.Created())
+        b.SetMemberName("capabilities")
+        b.BeginArray()
+        for c in self.Capabilities().Items() {
+            b.AddStringValue(c)
+        }
+        b.EndArray()
+        b.SetMemberName("enabled")
+        b.BeginArray()
+        for c2 in self.Enabled().Items() {
+            b.AddStringValue(c2)
+        }
+        b.EndArray()
+        b.SetMemberName("endpoints")
+        b.BeginObject()
+        const table = self.Endpoints()
+        for key in table.Keys().Items() {
+            const entry = table.At(key)
+            b.SetMemberName(key)
+            b.AddStringValue(entry)
+        }
+        b.EndObject()
+        b.EndObject()
+        return b.GetRoot()
+    }
+}
+
+/// Writes a file that only its owner can read, in a folder only its owner can open.
+fn WritePrivate(path String, content String) Result<bool, values.Fault> {
+    discard gio.MkdirWithParents(values.DirectoryName(path), 448)
+    gio.FileSetContentsFull(path, bytes.FromText(content), gio.FileSetContentsFlagsConsistent(), 384) else problem {
+        return .Err(values.NewFault("GLib.FileError.FAILED", problem.Message))
+    }
+    .Ok(true)
+}
+
+fn NoAccountRecord() AccountRecord { AccountRecord { cell = cells.NullCell<accountRecordData>() } }
+
+fn accountRecordFields() accountRecordData {
+    accountRecordData {
+        endpoints = cells.TextTable()
+        id = ""
+        provider = ""
+        displayName = ""
+        identity = ""
+        server = ""
+        auth = "password"
+        attention = ""
+        created = 0
+        capabilities = cells.Texts()
+        enabled = cells.Texts()
+    }
+}
+
+fn freshAccountRecord() AccountRecord {
+    AccountRecord { cell = cells.NewCell(accountRecordFields()) }
+}
+
+fn NewAccountRecord() AccountRecord {
+    const made = freshAccountRecord()
+    made
+}
+
+fn AccountRecordStr(o jsondoc.Object, key String) String {
+    if !o.HasMember(key) return ""
+    const n = o.GetMember(key)
+    if n.GetNodeType() != jsondoc.NodeType.Value || n.GetValueKind() != jsondoc.ValueKind.Text return ""
+    cells.OrEmpty(n.GetString())
+}
+
+fn AccountRecordStrv(o jsondoc.Object, key String) cells.List<String> {
+    var result = cells.Texts()
+    if !o.HasMember(key) || o.GetMember(key).GetNodeType() != jsondoc.NodeType.Array return result.Copy()
+    for n in o.GetArrayMember(key).GetElements().Items() {
+        if n.GetNodeType() == jsondoc.NodeType.Value {
+            result.Add(cells.OrEmpty(n.GetString()))
+        }
+    }
+    return result.Copy()
+}
+
+fn AccountRecordFromJson(o jsondoc.Object) AccountRecord {
+    const r = NewAccountRecord()
+    r.SetIdValue(AccountRecordStr(o, "id"))
+    r.SetProvider(AccountRecordStr(o, "provider"))
+    r.SetDisplayName(AccountRecordStr(o, "display-name"))
+    r.SetIdentity(AccountRecordStr(o, "identity"))
+    r.SetServer(AccountRecordStr(o, "server"))
+    r.SetAuth(AccountRecordStr(o, "auth"))
+    if r.Auth() == "" {
+        r.SetAuth("password")
+    }
+    r.SetAttention(AccountRecordStr(o, "attention"))
+    r.SetCreated(o.GetIntMember("created") if o.HasMember("created") else 0)
+    r.SetCapabilities(AccountRecordStrv(o, "capabilities"))
+    r.SetEnabled(AccountRecordStrv(o, "enabled"))
+    if o.HasMember("endpoints") && o.GetMember("endpoints").GetNodeType() == jsondoc.NodeType.Object {
+        const eo = o.GetObjectMember("endpoints")
+        for k in eo.GetMembers().Items() {
+            r.Endpoints().Set(strings.Copy(k), AccountRecordStr(eo, k))
+        }
+    }
+    return r
+}
+
+struct accountStoreData {
+    accounts cells.List<AccountRecord>
+    path String
+}
+
+struct AccountStore implements cells.Handle<AccountStore> {
+    cell cells.Cell<accountStoreData>
+
+    fn Clone(self) AccountStore { AccountStore { cell = self.cell.Clone() } }
+
+    fn Same(self, other AccountStore) bool { self.cell.Same(other.cell) }
+
+    fn IsNull(self) bool { self.cell.IsNull() }
+
+    fn Accounts(self) cells.List<AccountRecord> { cells.Read(self.cell, fn(data accountStoreData) cells.List<AccountRecord> { data.accounts.Clone() }) }
+
+    fn SetAccounts(self, value cells.List<AccountRecord>) void { self.cell.Edit(fn(&data accountStoreData) void capture(value) { data.accounts = value.Clone() }) }
+
+    fn Path(self) String { cells.Read(self.cell, fn(data accountStoreData) String { strings.Copy(data.path) }) }
+
+    fn SetPath(self, value String) void { self.cell.Edit(fn(&data accountStoreData) void capture(value) { data.path = strings.Copy(value) }) }
+
+    fn Load(self) void {
+        self.Accounts().Clear()
+        if !values.FileExists(self.Path()) return
+        var failure Option<values.Fault> = .None
+        while true {
+            const parser = jsondoc.NewParser()
+            const got = parser.LoadFromFile(self.Path()) else fault {
+                failure = .Some(fault)
+                break
+            }
+            const root = parser.GetRoot()
+            if root.IsNull() || root.GetNodeType() != jsondoc.NodeType.Object return
+            const o = root.GetObject()
+            if !o.HasMember("accounts") return
+            for n in o.GetArrayMember("accounts").GetElements().Items() {
+                if n.GetNodeType() != jsondoc.NodeType.Object continue
+                const r = AccountRecordFromJson(n.GetObject())
+                if r.IdValue() != "" && r.Provider() != "" {
+                    self.Accounts().Add(r.Clone())
+                }
+            }
+            break
+        }
+        match failure {
+            Some(e): {
+                values.Warn("cannot read " + self.Path() + ": " + e.Message)
+            }
+            None: {}
+        }
+    }
+
+    fn Save(self) Result<bool, values.Fault> {
+        const b = jsondoc.NewBuilder()
+        b.BeginObject()
+        b.SetMemberName("version")
+        b.AddIntValue(1)
+        b.SetMemberName("accounts")
+        b.BeginArray()
+        for r in self.Accounts().Items() {
+            b.AddValue(r.ToJson())
+        }
+        b.EndArray()
+        b.EndObject()
+        const gen = jsondoc.NewGenerator()
+        gen.SetPretty(true)
+        gen.SetRoot(b.GetRoot())
+        WritePrivate(self.Path(), gen.ToData())
+    }
+
+    fn Find(self, id String) AccountRecord {
+        for r in self.Accounts().Items() {
+            if r.IdValue() == id return r.Clone()
+        }
+        return NoAccountRecord()
+    }
+
+    fn FindIdentity(self, provider String, identity String, server String) AccountRecord {
+        for r in self.Accounts().Items() {
+            if r.Provider() == provider && values.Down(r.Identity()) == values.Down(identity) && r.Server() == server return r.Clone()
+        }
+        return NoAccountRecord()
+    }
+
+    fn NewId(self) String {
+        while true {
+            const id = cells.Substring(values.Replaced(values.NewUuid(), "-", ""), 0, 12)
+            if self.Find(id).IsNull() return id
+        }
+    }
+}
+
+fn NoAccountStore() AccountStore { AccountStore { cell = cells.NullCell<accountStoreData>() } }
+
+fn accountStoreFields() accountStoreData {
+    accountStoreData {
+        accounts = cells.Handles<AccountRecord>()
+        path = ""
+    }
+}
+
+fn freshAccountStore() AccountStore {
+    AccountStore { cell = cells.NewCell(accountStoreFields()) }
+}
+
+fn NewAccountStore(path String) AccountStore {
+    const made = freshAccountStore()
+    made.SetPath(strings.Copy(path))
+    made.Load()
+    made
+}
+
+fn AccountStoreDefaultPath() String {
+    return values.JoinPath([values.UserConfigDirectory(), "singularity", "accounts", "accounts.json"])
+}

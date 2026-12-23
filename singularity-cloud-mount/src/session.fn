@@ -1,0 +1,364 @@
+package main
+
+import sit
+import texts
+
+extern c fn openNative(point *const u8, name *const u8) *u8 as cm_session_open
+extern c fn descriptorNative(session *u8) i32 as cm_session_descriptor
+extern c fn receiveNative(session *u8) i32 as cm_session_receive
+extern c fn nextNative(session *u8) *u8 as cm_session_next
+extern c fn closeNative(session *u8) void as cm_session_close
+extern c fn unmountNative(point *const u8) i32 as cm_unmount
+extern c fn opNative(request *u8) i32 as cm_request_op
+extern c fn inoNative(request *u8) u64 as cm_request_ino
+extern c fn parentNative(request *u8) u64 as cm_request_parent
+extern c fn newParentNative(request *u8) u64 as cm_request_newparent
+extern c fn handleNative(request *u8) u64 as cm_request_handle
+extern c fn hasHandleNative(request *u8) i32 as cm_request_has_handle
+extern c fn nameNative(request *u8) *const u8 as cm_request_name
+extern c fn newNameNative(request *u8) *const u8 as cm_request_newname
+extern c fn sizeNative(request *u8) u64 as cm_request_size
+extern c fn offsetNative(request *u8) i64 as cm_request_offset
+extern c fn flagsNative(request *u8) i32 as cm_request_flags
+extern c fn toSetNative(request *u8) i32 as cm_request_to_set
+extern c fn attrSizeNative(request *u8) i64 as cm_request_attr_size
+extern c fn dataTextNative(request *u8) *const u8 as cm_request_data_text
+extern c fn freeNative(request *u8) void as cm_request_free
+extern c fn attrNative(request *u8, ino u64, mode u32, links u32, size i64, modified i64) void as cm_attr_set
+extern c fn replyErrNative(request *u8, code i32) void as cm_reply_err
+extern c fn replyEntryNative(request *u8, validity f64) void as cm_reply_entry
+extern c fn replyCreateNative(request *u8, validity f64, handle u64, direct i32) void as cm_reply_create
+extern c fn replyAttrNative(request *u8, validity f64) void as cm_reply_attr
+extern c fn replyOpenNative(request *u8, handle u64, direct i32) void as cm_reply_open
+extern c fn replyWriteNative(request *u8, count u64) void as cm_reply_write
+extern c fn replyFdNative(request *u8, fd i32, size u64, offset i64) void as cm_reply_fd
+extern c fn replyTextNative(request *u8, value *const u8) void as cm_reply_text
+extern c fn replyXattrSizeNative(request *u8, size u64) void as cm_reply_xattr_size
+extern c fn replyStatfsNative(request *u8, total u64, unused u64) void as cm_reply_statfs
+extern c fn dirBeginNative(request *u8) void as cm_dir_begin
+extern c fn dirAddNative(request *u8, name *const u8, ino u64, mode u32, next i64) i32 as cm_dir_add
+extern c fn replyDirNative(request *u8) void as cm_reply_dir
+extern c fn fileOpenNative(path *const u8, writable i32) i32 as cm_file_open
+extern c fn fileWriteNative(fd i32, request *u8) i64 as cm_file_write
+extern c fn fileSyncNative(fd i32) i32 as cm_file_sync
+extern c fn fileResizeNative(fd i32, size i64) i32 as cm_file_resize
+extern c fn pathResizeNative(path *const u8, size i64) i32 as cm_path_resize
+extern c fn fileCloseNative(fd i32) void as cm_file_close
+extern c fn symlinkNative(target *const u8, path *const u8) i32 as symlink
+
+/// The operations the kernel asks for.
+fn OpLookup() i32 { 0 }
+
+fn OpGetattr() i32 { 1 }
+
+fn OpSetattr() i32 { 2 }
+
+fn OpOpendir() i32 { 3 }
+
+fn OpReaddir() i32 { 4 }
+
+fn OpReleasedir() i32 { 5 }
+
+fn OpOpen() i32 { 6 }
+
+fn OpRead() i32 { 7 }
+
+fn OpWrite() i32 { 8 }
+
+fn OpFlush() i32 { 9 }
+
+fn OpFsync() i32 { 10 }
+
+fn OpRelease() i32 { 11 }
+
+fn OpCreate() i32 { 12 }
+
+fn OpMkdir() i32 { 13 }
+
+fn OpUnlink() i32 { 14 }
+
+fn OpRmdir() i32 { 15 }
+
+fn OpRename() i32 { 16 }
+
+fn OpStatfs() i32 { 17 }
+
+fn OpGetxattr() i32 { 18 }
+
+fn OpSetxattr() i32 { 19 }
+
+fn OpListxattr() i32 { 20 }
+
+fn OpRemovexattr() i32 { 21 }
+
+/// One question of the kernel; it is answered with an error if it is dropped without an answer.
+struct Request {
+    native *u8
+
+    fn Op(self) i32 {
+        // SAFETY: the request is live until it is dropped.
+        unsafe { return opNative(self.native) }
+    }
+
+    fn Ino(self) u64 {
+        // SAFETY: the request is live until it is dropped.
+        unsafe { return inoNative(self.native) }
+    }
+
+    fn Parent(self) u64 {
+        // SAFETY: the request is live until it is dropped.
+        unsafe { return parentNative(self.native) }
+    }
+
+    fn NewParent(self) u64 {
+        // SAFETY: the request is live until it is dropped.
+        unsafe { return newParentNative(self.native) }
+    }
+
+    fn Handle(self) u64 {
+        // SAFETY: the request is live until it is dropped.
+        unsafe { return handleNative(self.native) }
+    }
+
+    fn HasHandle(self) bool {
+        // SAFETY: the request is live until it is dropped.
+        unsafe { return hasHandleNative(self.native) != 0 }
+    }
+
+    fn Name(self) String {
+        // SAFETY: the name is terminated and lives as long as the request.
+        unsafe { return texts.TextFromPointer(nameNative(self.native)) }
+    }
+
+    fn NewName(self) String {
+        // SAFETY: the name is terminated and lives as long as the request.
+        unsafe { return texts.TextFromPointer(newNameNative(self.native)) }
+    }
+
+    fn Size(self) u64 {
+        // SAFETY: the request is live until it is dropped.
+        unsafe { return sizeNative(self.native) }
+    }
+
+    fn Offset(self) i64 {
+        // SAFETY: the request is live until it is dropped.
+        unsafe { return offsetNative(self.native) }
+    }
+
+    fn Flags(self) i32 {
+        // SAFETY: the request is live until it is dropped.
+        unsafe { return flagsNative(self.native) }
+    }
+
+    fn SetsSize(self) bool {
+        // SAFETY: the request is live until it is dropped.
+        unsafe { return (toSetNative(self.native) & 8) != 0 }
+    }
+
+    fn AttrSize(self) i64 {
+        // SAFETY: the request is live until it is dropped.
+        unsafe { return attrSizeNative(self.native) }
+    }
+
+    fn DataText(self) String {
+        // SAFETY: the data is kept terminated and lives as long as the request.
+        unsafe { return texts.TextFromPointer(dataTextNative(self.native)) }
+    }
+
+    /// Describes the node the next answer is about.
+    fn Describe(self, facts NodeFacts) void {
+        // SAFETY: the request is live until it is dropped.
+        unsafe { attrNative(self.native, facts.Ino, facts.Mode, facts.Links, facts.Size, facts.Modified) }
+    }
+
+    fn ReplyErr(self, code i32) void {
+        // SAFETY: the native side answers a request only once.
+        unsafe { replyErrNative(self.native, code) }
+    }
+
+    fn ReplyEntry(self, validity f64) void {
+        // SAFETY: the native side answers a request only once.
+        unsafe { replyEntryNative(self.native, validity) }
+    }
+
+    fn ReplyCreate(self, validity f64, handle u64) void {
+        // SAFETY: the native side answers a request only once.
+        unsafe { replyCreateNative(self.native, validity, handle, 0) }
+    }
+
+    fn ReplyAttr(self, validity f64) void {
+        // SAFETY: the native side answers a request only once.
+        unsafe { replyAttrNative(self.native, validity) }
+    }
+
+    fn ReplyOpen(self, handle u64, direct bool) void {
+        const flag i32 = 1 if direct else 0
+        // SAFETY: the native side answers a request only once.
+        unsafe { replyOpenNative(self.native, handle, flag) }
+    }
+
+    fn ReplyWrite(self, count u64) void {
+        // SAFETY: the native side answers a request only once.
+        unsafe { replyWriteNative(self.native, count) }
+    }
+
+    fn ReplyFile(self, fd i32) void {
+        // SAFETY: the native side answers a request only once and the descriptor is open.
+        unsafe { replyFdNative(self.native, fd, sizeNative(self.native), offsetNative(self.native)) }
+    }
+
+    fn ReplyText(self, value String) void {
+        const held = texts.NewCText(value)
+        // SAFETY: the text lives across the call.
+        unsafe { replyTextNative(self.native, held.Pointer()) }
+    }
+
+    fn ReplyXattrSize(self, size u64) void {
+        // SAFETY: the native side answers a request only once.
+        unsafe { replyXattrSizeNative(self.native, size) }
+    }
+
+    fn ReplyStatfs(self, total u64, unused u64) void {
+        // SAFETY: the native side answers a request only once.
+        unsafe { replyStatfsNative(self.native, total, unused) }
+    }
+
+    fn BeginDir(self) void {
+        // SAFETY: the request is live until it is dropped.
+        unsafe { dirBeginNative(self.native) }
+    }
+
+    /// Adds one name to a listing, or tells that there is no more room.
+    fn AddName(self, name String, ino u64, mode u32, next i64) bool {
+        const held = texts.NewCText(name)
+        // SAFETY: the name lives across the call.
+        unsafe { return dirAddNative(self.native, held.Pointer(), ino, mode, next) != 0 }
+    }
+
+    fn ReplyDir(self) void {
+        // SAFETY: the native side answers a request only once.
+        unsafe { replyDirNative(self.native) }
+    }
+
+    /// Writes what the request carries into an open file and returns the bytes written, or an error below zero.
+    fn WriteInto(self, fd i32) i64 {
+        // SAFETY: the descriptor is open and the data lives as long as the request.
+        unsafe { return fileWriteNative(fd, self.native) }
+    }
+
+    fn drop(&self) void {
+        // SAFETY: this is the only owner of the request.
+        unsafe { freeNative(self.native) }
+    }
+}
+
+/// What the kernel wants to know about a file or folder.
+struct NodeFacts {
+    Ino u64
+    Mode u32
+    Links u32
+    Size i64
+    Modified i64
+}
+
+/// A mounted file system.
+struct Session {
+    native *u8
+    source u32
+
+    fn drop(&self) void {
+        if self.source != 0 { discard sit.RemoveSource(self.source) }
+        // SAFETY: this is the only owner of the session, and nothing watches its descriptor any more.
+        unsafe { closeNative(self.native) }
+    }
+}
+
+fn takeRequest(native *u8) Option<Request> {
+    // SAFETY: the session is live while its descriptor is watched.
+    unsafe {
+        const found = nextNative(native)
+        if found == null<*u8>() return .None
+        return .Some(Request { native = found })
+    }
+}
+
+fn receive(native *u8) i32 {
+    // SAFETY: the session is live while its descriptor is watched.
+    unsafe { return receiveNative(native) }
+}
+
+/// Mounts a file system and hands every question of the kernel to a function until it is unmounted.
+fn OpenSession(point String, name String, $asked fn($Request) void, $closed fn() void) Option<Session> {
+    const where = texts.NewCText(point)
+    const label = texts.NewCText(name)
+    var native = null<*u8>()
+    var descriptor i32 = -1
+    // SAFETY: both texts live across the calls.
+    unsafe {
+        native = openNative(where.Pointer(), label.Pointer())
+        if native == null<*u8>() return .None
+        descriptor = descriptorNative(native)
+    }
+    const watched = native
+    const source = sit.AddFd(0, descriptor, 1, fn(ready u32) bool capture(watched, $asked, $closed) {
+        discard ready
+        var mounted = true
+        var turns = 0
+        while turns < 64 {
+            turns += 1
+            const got = receive(watched)
+            if got < 0 { mounted = false }
+            if got <= 0 break
+        }
+        while true {
+            const request = takeRequest(watched) else { break }
+            asked($request)
+        }
+        if !mounted { closed() }
+        mounted
+    })
+    .Some(Session { native = native source = source })
+}
+
+/// Removes a mount, also one whose program is gone.
+fn UnmountPoint(point String) bool {
+    const held = texts.NewCText(point)
+    // SAFETY: the text lives across the call.
+    unsafe { return unmountNative(held.Pointer()) != 0 }
+}
+
+/// Opens a file and returns its descriptor, or an error below zero.
+fn FileOpen(path String, writable bool) i32 {
+    const held = texts.NewCText(path)
+    const flag i32 = 1 if writable else 0
+    // SAFETY: the text lives across the call.
+    unsafe { return fileOpenNative(held.Pointer(), flag) }
+}
+
+fn FileSync(fd i32) void {
+    // SAFETY: the descriptor is open.
+    unsafe { discard fileSyncNative(fd) }
+}
+
+fn FileResize(fd i32, size i64) i32 {
+    // SAFETY: the descriptor is open.
+    unsafe { return fileResizeNative(fd, size) }
+}
+
+fn PathResize(path String, size i64) i32 {
+    const held = texts.NewCText(path)
+    // SAFETY: the text lives across the call.
+    unsafe { return pathResizeNative(held.Pointer(), size) }
+}
+
+fn FileClose(fd i32) void {
+    // SAFETY: the descriptor is open and not used afterwards.
+    unsafe { fileCloseNative(fd) }
+}
+
+fn MakeSymlink(target String, path String) bool {
+    const from = texts.NewCText(target)
+    const to = texts.NewCText(path)
+    // SAFETY: both texts live across the call.
+    unsafe { return symlinkNative(from.Pointer(), to.Pointer()) == 0 }
+}

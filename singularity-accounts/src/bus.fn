@@ -1,0 +1,147 @@
+package main
+
+import accountskit as kit
+import sinty
+import sinty.appcore
+import sinty.cells
+import sinty.fibers
+import sinty.values
+import std.text as strings
+
+fn accountsName() String { "dev.sinty.Accounts" }
+
+fn accountsPath() String { "/dev/sinty/Accounts" }
+
+fn accountsXml() String {
+    "<node><interface name=\"dev.sinty.Accounts\">" +
+        "<method name=\"ListAccounts\"><arg type=\"aa{sv}\" name=\"result\" direction=\"out\"/></method>" +
+        "<method name=\"ListProviders\"><arg type=\"aa{sv}\" name=\"result\" direction=\"out\"/></method>" +
+        "<method name=\"GetAccessToken\"><arg type=\"s\" name=\"id\" direction=\"in\"/><arg type=\"s\" name=\"capability\" direction=\"in\"/><arg type=\"b\" name=\"refresh\" direction=\"in\"/><arg type=\"s\" name=\"token\" direction=\"out\"/><arg type=\"i\" name=\"expires_in\" direction=\"out\"/></method>" +
+        "<method name=\"GetCredentials\"><arg type=\"s\" name=\"id\" direction=\"in\"/><arg type=\"s\" name=\"capability\" direction=\"in\"/><arg type=\"s\" name=\"username\" direction=\"out\"/><arg type=\"s\" name=\"secret\" direction=\"out\"/><arg type=\"s\" name=\"mechanism\" direction=\"out\"/></method>" +
+        "<method name=\"SetCapabilityEnabled\"><arg type=\"s\" name=\"id\" direction=\"in\"/><arg type=\"s\" name=\"capability\" direction=\"in\"/><arg type=\"b\" name=\"enabled\" direction=\"in\"/></method>" +
+        "<method name=\"SetDisplayName\"><arg type=\"s\" name=\"id\" direction=\"in\"/><arg type=\"s\" name=\"name\" direction=\"in\"/></method>" +
+        "<method name=\"RemoveAccount\"><arg type=\"s\" name=\"id\" direction=\"in\"/></method>" +
+        "<method name=\"AddAccount\"><arg type=\"s\" name=\"provider\" direction=\"in\"/><arg type=\"a{sv}\" name=\"settings\" direction=\"in\"/><arg type=\"s\" name=\"secret\" direction=\"in\"/><arg type=\"s\" name=\"result\" direction=\"out\"/></method>" +
+        "<method name=\"UpdatePassword\"><arg type=\"s\" name=\"id\" direction=\"in\"/><arg type=\"s\" name=\"secret\" direction=\"in\"/></method>" +
+        "<method name=\"BeginSignIn\"><arg type=\"s\" name=\"provider\" direction=\"in\"/><arg type=\"a{sv}\" name=\"settings\" direction=\"in\"/><arg type=\"s\" name=\"flow_id\" direction=\"out\"/><arg type=\"s\" name=\"url\" direction=\"out\"/></method>" +
+        "<method name=\"GetSignInHelper\"><arg type=\"s\" name=\"result\" direction=\"out\"/></method>" +
+        "<method name=\"CompleteSignIn\"><arg type=\"s\" name=\"flow_id\" direction=\"in\"/><arg type=\"s\" name=\"address\" direction=\"in\"/></method>" +
+        "<method name=\"CancelSignIn\"><arg type=\"s\" name=\"flow_id\" direction=\"in\"/></method>" +
+        "<method name=\"ReportProblem\"><arg type=\"s\" name=\"id\" direction=\"in\"/><arg type=\"s\" name=\"capability\" direction=\"in\"/><arg type=\"s\" name=\"reason\" direction=\"in\"/></method>" +
+        "<method name=\"SetOauthClient\"><arg type=\"s\" name=\"provider\" direction=\"in\"/><arg type=\"s\" name=\"client_id\" direction=\"in\"/><arg type=\"s\" name=\"client_secret\" direction=\"in\"/></method>" +
+        "<signal name=\"AccountAdded\"><arg type=\"s\" name=\"id\"/></signal>" +
+        "<signal name=\"AccountRemoved\"><arg type=\"s\" name=\"id\"/></signal>" +
+        "<signal name=\"AccountChanged\"><arg type=\"s\" name=\"id\"/></signal>" +
+        "<signal name=\"NeedsAttention\"><arg type=\"s\" name=\"id\"/><arg type=\"s\" name=\"reason\"/></signal>" +
+        "<signal name=\"SignInFinished\"><arg type=\"s\" name=\"flow_id\"/><arg type=\"s\" name=\"account_id\"/><arg type=\"s\" name=\"error_message\"/></signal>" +
+        "</interface></node>"
+}
+
+/// Returns the bus name of an error of the service.
+fn BusErrorOf(fault values.Fault) String {
+    if !fault.Matches("Singularity.AccountsDaemon.AccountsError") return sinty.BusErrorFailed()
+    const kind = cells.Substring(fault.Code, cells.Length("Singularity.AccountsDaemon.AccountsError."), -1)
+    const name = cells.NewWriterWith("dev.sinty.Accounts.Error.")
+    for part in cells.Split(kind, "_", 0).Items() {
+        name.Append(cells.Substring(part, 0, 1) + values.Down(cells.Substring(part, 1, -1)))
+    }
+    name.Text()
+}
+
+fn dictionaries(entries cells.List<cells.Map<String, appcore.Variant>>) appcore.Variant {
+    const all = appcore.NewVariantBuilder("aa{sv}")
+    for entry in entries.Items() {
+        const one = appcore.NewVariantBuilder("a{sv}")
+        for key in entry.Keys().Items() { one.AddEntry(appcore.VariantString(key), entry.At(key)) }
+        all.AddValue(one.End())
+    }
+    all.End()
+}
+
+fn answerWith(results [appcore.Variant]) sinty.Variant { appcore.SintyVariant(appcore.VariantTuple(appcore.VariantsOf(results))) }
+
+fn nothing(result Result<bool, values.Fault>) Result<sinty.Variant, values.Fault> {
+    match result {
+        Ok(_): .Ok(sinty.VariantTuple0())
+        Err(problem): .Err(problem.Clone())
+    }
+}
+
+/// Runs one call of the bus and gives its results.
+fn Answer(accounts Service, method String, given appcore.Variant) Result<sinty.Variant, values.Fault> {
+    const first = textAt(given, 0)
+    const second = textAt(given, 1)
+    match method {
+        "ListAccounts": { return .Ok(answerWith([dictionaries(accounts.ListAccounts())])) }
+        "ListProviders": { return .Ok(answerWith([dictionaries(accounts.ListProviders())])) }
+        "GetAccessToken": {
+            const token = accounts.GetAccessToken(first, second, given.GetChildValue(2).GetBoolean()) else fault { return .Err(fault) }
+            return .Ok(answerWith([appcore.VariantString(token.Token), appcore.VariantInt32(token.ExpiresIn)]))
+        }
+        "GetCredentials": {
+            const found = accounts.GetCredentials(first, second) else fault { return .Err(fault) }
+            return .Ok(answerWith([appcore.VariantString(found.Username), appcore.VariantString(found.Secret), appcore.VariantString(found.Mechanism)]))
+        }
+        "SetCapabilityEnabled": { return nothing(accounts.SetCapabilityEnabled(first, second, given.GetChildValue(2).GetBoolean())) }
+        "SetDisplayName": { return nothing(accounts.SetDisplayName(first, second)) }
+        "RemoveAccount": { return nothing(accounts.RemoveAccount(first)) }
+        "AddAccount": {
+            const id = accounts.AddAccount(first, given.GetChildValue(1), textAt(given, 2)) else fault { return .Err(fault) }
+            return .Ok(answerWith([appcore.VariantString(id)]))
+        }
+        "UpdatePassword": { return nothing(accounts.UpdatePassword(first, second)) }
+        "BeginSignIn": {
+            const started = accounts.BeginSignIn(first, given.GetChildValue(1)) else fault { return .Err(fault) }
+            return .Ok(answerWith([appcore.VariantString(started.FlowId), appcore.VariantString(started.Url)]))
+        }
+        "GetSignInHelper": { return .Ok(answerWith([appcore.VariantString(accounts.GetSignInHelper())])) }
+        "CompleteSignIn": { return nothing(accounts.CompleteSignIn(first, second)) }
+        "CancelSignIn": { return nothing(accounts.CancelSignIn(first)) }
+        "ReportProblem": { return nothing(accounts.ReportProblem(first, second, textAt(given, 2))) }
+        "SetOauthClient": { return nothing(accounts.SetOauthClient(first, second, textAt(given, 2))) }
+        _: { return .Err(values.NewFault(sinty.BusErrorUnknownMethod(), "Unknown method " + method)) }
+    }
+}
+
+fn textAt(given appcore.Variant, index i32) String {
+    const value = given.GetChildValue(index)
+    if value.IsNull() || !value.IsOfType("s") return ""
+    value.GetString()
+}
+
+fn answerCall(accounts Service, call sinty.Invocation, parameters sinty.Variant) void {
+    const owner = accounts.Clone()
+    const method = strings.Copy(call.Method)
+    const given = appcore.VariantFromSinty(parameters)
+    const reply = call.DeferReply()
+    const refuse = call.DeferFailure()
+    fibers.Start(fn() void capture($owner, $method, $given, $reply, $refuse) {
+        const results = Answer(owner, method, given) else fault {
+            refuse(BusErrorOf(fault), fault.Message)
+            return
+        }
+        reply(.Ok(results))
+    })
+}
+
+fn sendEvent(bus sinty.Bus, event ServiceEvent) void {
+    match event {
+        AccountAdded(id): sendSignal(bus, "AccountAdded", [appcore.VariantString(id)])
+        AccountRemoved(id): sendSignal(bus, "AccountRemoved", [appcore.VariantString(id)])
+        AccountChanged(id): sendSignal(bus, "AccountChanged", [appcore.VariantString(id)])
+        NeedsAttention(id, reason): sendSignal(bus, "NeedsAttention", [appcore.VariantString(id), appcore.VariantString(reason)])
+        SignInFinished(flow, id, problem): sendSignal(bus, "SignInFinished", [appcore.VariantString(flow), appcore.VariantString(id), appcore.VariantString(problem)])
+    }
+}
+
+fn sendSignal(bus sinty.Bus, name String, parameters [appcore.Variant]) void { bus.Emit(accountsPath(), accountsName(), name, answerWith(parameters)) }
+
+/// Puts the service on the bus.
+fn ExportAccounts(bus sinty.Bus, accounts Service) Result<own sinty.Export, String> {
+    const owner = accounts.Clone()
+    const speaker = bus.Share()
+    accounts.OnEvent(fn(event ServiceEvent) void capture($speaker) { sendEvent(speaker, event) })
+    bus.Export(accountsPath(), accountsXml(), accountsName(), fn(call sinty.Invocation, parameters sinty.Variant) void capture($owner) {
+        answerCall(owner, call, parameters)
+    })
+}

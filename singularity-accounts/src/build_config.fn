@@ -1,0 +1,34 @@
+package main
+
+import texts
+
+extern c fn googleClient() *const u8 as singularity_accounts_google_client
+extern c fn googleSecret() *const u8 as singularity_accounts_google_secret
+extern c fn microsoftClient() *const u8 as singularity_accounts_microsoft_client
+extern c fn microsoftTenant() *const u8 as singularity_accounts_microsoft_tenant
+
+/// Copies a client setting that was chosen when the program was built.
+fn builtIn(value *const u8) String {
+    // SAFETY: the native side returns terminated constant text.
+    unsafe { return texts.TextFromPointer(value) }
+}
+
+fn BuiltInGoogleClient() String {
+    // SAFETY: the function only returns constant text.
+    unsafe { return builtIn(googleClient()) }
+}
+
+fn BuiltInGoogleSecret() String {
+    // SAFETY: the function only returns constant text.
+    unsafe { return builtIn(googleSecret()) }
+}
+
+fn BuiltInMicrosoftClient() String {
+    // SAFETY: the function only returns constant text.
+    unsafe { return builtIn(microsoftClient()) }
+}
+
+fn BuiltInMicrosoftTenant() String {
+    // SAFETY: the function only returns constant text.
+    unsafe { return builtIn(microsoftTenant()) }
+}

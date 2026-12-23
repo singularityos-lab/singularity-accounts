@@ -1,0 +1,298 @@
+package main
+
+import accountskit as kit
+import sinty.appcore
+import sinty.cells
+import sinty.i18n
+import sinty.jsondoc
+import sinty.platform
+import sinty.values
+import std.format
+import std.text as strings
+
+fn invalid(message String) values.Fault { kit.AccountsFault("INVALID", message) }
+
+fn portFrom(source String, fallback u16) u16 {
+    var number u64 = 0
+    if !values.TryUlong(source, &number) || number == 0 return fallback
+    const port = u16.From(number) else { return fallback }
+    port
+}
+
+fn trusts(settings appcore.Variant) bool { settingOf(settings, "accept-invalid-tls", "") == "true" }
+
+/// Checks the sign-in details of an account with its server and describes the account.
+fn PrepareAccount(provider String, settings appcore.Variant, secret String) Result<AccountRecord, values.Fault> {
+    const info = FindProvider(provider)
+    if info.IsNull() || (info.Auth() == "oauth2" && provider != "google") {
+        return .Err(invalid(i18n.Fill1(kit.Tr("Accounts of type %s cannot be added with a password"), provider)))
+    }
+    if secret == "" return .Err(invalid(kit.Tr("Enter the password")))
+    const record = NewAccountRecord()
+    record.SetProvider(provider)
+    record.SetAuth("password")
+    if trusts(settings) { record.Endpoints().Set("tls-accept-invalid", "true") }
+    const prepared = prepareFor(provider, record, settings, secret) else fault { return .Err(fault) }
+    discard prepared
+    if record.DisplayName() == "" { record.SetDisplayName(settingOf(settings, "display-name", "")) }
+    .Ok(record)
+}
+
+fn prepareFor(provider String, record AccountRecord, settings appcore.Variant, secret String) Result<bool, values.Fault> {
+    match provider {
+        "imap" | "proton" | "google" | "exchange": prepareMail(provider, record, settings, secret)
+        "caldav": prepareDav(record, settings, secret)
+        "webdav": prepareWebdav(record, settings, secret)
+        "nextcloud" | "owncloud": prepareCloud(record, settings, secret)
+        "jellyfin" | "subsonic": prepareMedia(provider, record, settings, secret)
+        "listenbrainz": prepareListens(record, settings, secret)
+        _: .Err(invalid(i18n.Fill1(kit.Tr("Unknown account type %s"), provider)))
+    }
+}
+
+/// How a mail server is reached.
+struct mailServer {
+    host String
+    security String
+    port u16
+}
+
+fn mailServerOf(kind String, record AccountRecord, settings appcore.Variant, proton bool, bridge u16, secure u16, plain u16) mailServer {
+    const security = settingOf(settings, kind + "-security", record.Endpoint(kind + "-security", if proton { "starttls" } else { "tls" }))
+    const usual = if proton { bridge } else { if security == "tls" { secure } else { plain } }
+    mailServer {
+        host = settingOf(settings, kind + "-host", record.Endpoint(kind + "-host", if proton { "127.0.0.1" } else { "" }))
+        port = portFrom(settingOf(settings, kind + "-port", record.Endpoint(kind + "-port", "")), usual)
+        security = security
+    }
+}
+
+fn keepMailServer(kind String, record AccountRecord, server mailServer, user String) void {
+    record.Endpoints().Set(kind + "-host", strings.Copy(server.host))
+    record.Endpoints().Set(kind + "-port", format.U32(u32.From(server.port)))
+    record.Endpoints().Set(kind + "-security", strings.Copy(server.security))
+    record.Endpoints().Set(kind + "-user", strings.Copy(user))
+}
+
+fn prepareMail(provider String, record AccountRecord, settings appcore.Variant, secret String) Result<bool, values.Fault> {
+    const email = settingOf(settings, "email", "")
+    if !strings.Contains(email, "@") return .Err(invalid(kit.Tr("Enter a valid email address")))
+    record.SetIdentity(email)
+    const named = settingOf(settings, "username", email)
+    const user = if named == "" { strings.Copy(email) } else { named }
+    if provider == "exchange" {
+        const found = prepareExchange(record, settings, user, secret) else fault { return .Err(fault) }
+        discard found
+        if settingOf(settings, "imap-host", "") == "" return .Ok(true)
+    }
+    if provider == "google" { ApplyDefaults(record, OAuthConfigLoad("google")) }
+    const proton = provider == "proton"
+    const incoming = mailServerOf("imap", record, settings, proton, 1143, 993, 143)
+    const outgoing = mailServerOf("smtp", record, settings, proton, 1025, 465, 587)
+    if incoming.host == "" || outgoing.host == "" return .Err(invalid(kit.Tr("Enter the incoming and outgoing servers")))
+    if proton { record.Endpoints().Set("tls-accept-invalid", "true") }
+    const trusting = record.Endpoint("tls-accept-invalid", "") == "true"
+    const read = NewMailProbe(incoming.host, trusting).ImapLogin(incoming.port, incoming.security, user, secret, "password") else fault { return .Err(fault) }
+    discard read
+    const sent = NewMailProbe(outgoing.host, trusting).SmtpLogin(outgoing.port, outgoing.security, user, secret, "password") else fault { return .Err(fault) }
+    discard sent
+    record.Endpoints().Set("mail-address", strings.Copy(email))
+    record.Endpoints().Set("mail-name", settingOf(settings, "name", ""))
+    keepMailServer("imap", record, incoming, user)
+    keepMailServer("smtp", record, outgoing, user)
+    record.Endpoints().Set("mail-auth", "password")
+    const uses = if provider == "exchange" { record.Capabilities().Copy() } else { cells.Texts() }
+    uses.Add("mail")
+    record.SetCapabilities(uses)
+    record.SetServer(incoming.host)
+    .Ok(true)
+}
+
+fn missingServer() values.Fault { invalid(kit.Tr("Enter the server address and user name")) }
+
+fn prepareDav(record AccountRecord, settings appcore.Variant, secret String) Result<bool, values.Fault> {
+    const server = NormalizeServer(settingOf(settings, "server", ""))
+    const user = settingOf(settings, "username", "")
+    if server == "" || user == "" return .Err(missingServer())
+    const homes = CheckDav(NewHttpProbe(trusts(settings)), server, HttpProbeBasic(user, secret)) else fault { return .Err(fault) }
+    if !homes.Calendars && !homes.Contacts {
+        return .Err(kit.AccountsFault("PROTOCOL", kit.Tr("The server offers neither calendars nor address books")))
+    }
+    const uses = cells.Texts()
+    const points = record.Endpoints()
+    if homes.Calendars {
+        uses.Add("calendar")
+        uses.Add("tasks")
+        points.Set("caldav", strings.Copy(server))
+        points.Set("calendar-api", "caldav")
+        points.Set("tasks-api", "caldav")
+    }
+    if homes.Contacts {
+        uses.Add("contacts")
+        points.Set("carddav", strings.Copy(server))
+        points.Set("contacts-api", "carddav")
+    }
+    record.SetCapabilities(uses)
+    record.SetServer(server)
+    record.SetIdentity(user)
+    points.Set("dav-user", user)
+    .Ok(true)
+}
+
+fn prepareWebdav(record AccountRecord, settings appcore.Variant, secret String) Result<bool, values.Fault> {
+    var server = settingOf(settings, "server", "")
+    if !strings.StartsWith(server, "http") { server = "https://" + server }
+    if !strings.EndsWith(server, "/") { server += "/" }
+    const user = settingOf(settings, "username", "")
+    if user == "" return .Err(missingServer())
+    const checked = CheckWebdav(NewHttpProbe(trusts(settings)), server, HttpProbeBasic(user, secret)) else fault { return .Err(fault) }
+    discard checked
+    record.SetCapabilities(cells.TextsOf(["files"]))
+    record.Endpoints().Set("webdav", strings.Copy(server))
+    record.Endpoints().Set("files-api", "webdav")
+    record.Endpoints().Set("dav-user", strings.Copy(user))
+    record.SetServer(server)
+    record.SetIdentity(user + "@" + HostOf(server))
+    .Ok(true)
+}
+
+fn prepareCloud(record AccountRecord, settings appcore.Variant, secret String) Result<bool, values.Fault> {
+    const server = NormalizeServer(settingOf(settings, "server", ""))
+    const user = settingOf(settings, "username", "")
+    if server == "" || user == "" return .Err(missingServer())
+    record.SetServer(server)
+    record.SetIdentity(user)
+    record.Endpoints().Set("dav-user", strings.Copy(user))
+    describeCloud(record, user, secret, trusts(settings))
+}
+
+fn prepareMedia(provider String, record AccountRecord, settings appcore.Variant, secret String) Result<bool, values.Fault> {
+    const server = NormalizeServer(settingOf(settings, "server", ""))
+    const user = settingOf(settings, "username", "")
+    if server == "" || user == "" return .Err(missingServer())
+    record.SetServer(server)
+    const http = NewHttpProbe(trusts(settings))
+    if provider == "jellyfin" return CheckJellyfin(http, record, user, secret)
+    CheckSubsonic(http, record, user, secret)
+}
+
+fn prepareListens(record AccountRecord, settings appcore.Variant, secret String) Result<bool, values.Fault> {
+    const usual = "https://api.listenbrainz.org"
+    const server = NormalizeServer(settingOf(settings, "server", usual))
+    record.SetServer(if server == "" { usual } else { server })
+    CheckListenbrainz(NewHttpProbe(trusts(settings)), record, secret)
+}
+
+fn objectIn(source jsondoc.Object, name String) jsondoc.Object {
+    if source.IsNull() || !source.HasMember(name) || source.GetMember(name).GetNodeType() != jsondoc.NodeType.Object return jsondoc.NoObject()
+    source.GetObjectMember(name)
+}
+
+/// Asks a Nextcloud or ownCloud server who the person is and what it offers.
+fn describeCloud(record AccountRecord, user String, secret String, trusting bool) Result<bool, values.Fault> {
+    const http = NewHttpProbe(trusting)
+    const authorization = HttpProbeBasic(user, secret)
+    const headers = cells.TextTable()
+    headers.Set("OCS-APIRequest", "true")
+    headers.Set("Accept", "application/json")
+    const server = record.Server()
+    const who = http.Request("GET", server + "/ocs/v2.php/cloud/user?format=json", .Some(strings.Copy(authorization)), .None, .None, headers) else fault { return .Err(fault) }
+    if who.Status() == 401 || who.Status() == 403 return .Err(refusedPassword())
+    if who.Status() == 404 return .Err(kit.AccountsFault("PROTOCOL", i18n.Fill1(kit.Tr("%s is not a Nextcloud or ownCloud server"), HostOf(server))))
+    if who.Status() != 200 return .Err(kit.AccountsFault("PROTOCOL", i18n.Fill1(kit.Tr("The server answered HTTP %u"), format.U32(who.Status()))))
+    const person = objectIn(objectIn(parsedObject(who.Body()), "ocs"), "data")
+    const points = record.Endpoints()
+    if !person.IsNull() {
+        if person.HasMember("id") { points.Set("dav-user", textMember(person, "id")) }
+        if person.HasMember("display-name") && person.GetMember("display-name").GetNodeType() == jsondoc.NodeType.Value {
+            record.SetDisplayName(textMember(person, "display-name"))
+        }
+    }
+    const uses = cells.TextsOf(["calendar", "contacts", "tasks", "files"])
+    const offer = http.Request("GET", server + "/ocs/v2.php/cloud/capabilities?format=json", .Some(strings.Copy(authorization)), .None, .None, headers) else fault { return .Err(fault) }
+    if offer.Status() == 200 && strings.Contains(offer.Body(), "\"notes\"") {
+        uses.Add("notes")
+        points.Set("notes", server + "/index.php/apps/notes/api/v1/")
+    }
+    if record.Provider() == "nextcloud" {
+        uses.Add("photos")
+        uses.Add("music")
+        uses.Add("videos")
+        points.Set("music-api", "webdav")
+        points.Set("videos-api", "webdav")
+        if offer.Status() == 200 && strings.Contains(offer.Body(), "\"spreed\"") {
+            uses.Add("chat")
+            points.Set("chat-api", "talk")
+        }
+    }
+    record.SetCapabilities(uses)
+    if record.DisplayName() != "" { record.SetDisplayName(record.DisplayName() + " (" + HostOf(server) + ")") }
+    ApplyDefaults(record, NoOAuthClient())
+    .Ok(true)
+}
+
+fn autodiscoverBody(address String) String {
+    "<?xml version=\"1.0\" encoding=\"utf-8\"?><Autodiscover xmlns=\"http://schemas.microsoft.com/exchange/autodiscover/outlook/requestschema/2006\"><Request><EMailAddress>" + cells.EscapeMarkup(address) + "</EMailAddress><AcceptableResponseSchema>http://schemas.microsoft.com/exchange/autodiscover/outlook/responseschema/2006a</AcceptableResponseSchema></Request></Autodiscover>"
+}
+
+fn calendarProbeBody() String {
+    "<?xml version=\"1.0\" encoding=\"utf-8\"?><soap:Envelope xmlns:soap=\"http://schemas.xmlsoap.org/soap/envelope/\" xmlns:t=\"http://schemas.microsoft.com/exchange/services/2006/types\" xmlns:m=\"http://schemas.microsoft.com/exchange/services/2006/messages\"><soap:Header><t:RequestServerVersion Version=\"Exchange2013\"/></soap:Header><soap:Body><m:GetFolder><m:FolderShape><t:BaseShape>IdOnly</t:BaseShape></m:FolderShape><m:FolderIds><t:DistinguishedFolderId Id=\"calendar\"/></m:FolderIds></m:GetFolder></soap:Body></soap:Envelope>"
+}
+
+fn findTag(xml String, tag String) String {
+    const found = platform.KnownRegex("<([a-zA-Z0-9]+:)?" + tag + ">\\s*([^<\\s]+)\\s*</", 0).Match(xml)
+    if !found.Matches() return ""
+    cells.OrEmpty(found.Fetch(2))
+}
+
+fn postXml(http HttpProbe, url String, authorization String, body String) Result<HttpResult, values.Fault> {
+    http.Request("POST", url, .Some(strings.Copy(authorization)), .Some("text/xml; charset=utf-8"), .Some(strings.Copy(body)), cells.NullMap<String, String>())
+}
+
+fn prepareExchange(record AccountRecord, settings appcore.Variant, user String, secret String) Result<bool, values.Fault> {
+    const http = NewHttpProbe(trusts(settings))
+    const authorization = HttpProbeBasic(user, secret)
+    const domain = cells.Substring(record.Identity(), cells.IndexOf(record.Identity(), "@", 0) + 1, -1)
+    const server = settingOf(settings, "server", "")
+    const candidates = cells.Texts()
+    if server != "" { candidates.Add(NormalizeServer(server) + "/autodiscover/autodiscover.xml") }
+    candidates.Add("https://" + domain + "/autodiscover/autodiscover.xml")
+    candidates.Add("https://autodiscover." + domain + "/autodiscover/autodiscover.xml")
+    var ews = ""
+    var refused = false
+    for url in candidates.Items() {
+        const reply = postXml(http, url, authorization, autodiscoverBody(record.Identity())) else fault {
+            values.Debug("autodiscover " + url + ": " + fault.Message)
+            continue
+        }
+        if reply.Status() == 401 { refused = true }
+        if reply.Status() != 200 { continue }
+        const found = findTag(reply.Body(), "EwsUrl")
+        if found != "" {
+            ews = found
+            break
+        }
+    }
+    if ews == "" && server != "" { ews = NormalizeServer(server) + "/EWS/Exchange.asmx" }
+    if ews == "" {
+        if refused return .Err(refusedPassword())
+        return .Err(kit.AccountsFault("PROTOCOL", i18n.Fill1(kit.Tr("No Exchange server found for %s. Enter the server name."), domain)))
+    }
+    const probe = postXml(http, ews, authorization, calendarProbeBody()) else fault { return .Err(fault) }
+    if probe.Status() == 401 {
+        const challenge = cells.OrEmpty(probe.Headers().GetList("WWW-Authenticate"))
+        if strings.Contains(challenge, "NTLM") && !strings.Contains(challenge, "Basic") {
+            return .Err(kit.AccountsFault("AUTH_FAILED", kit.Tr("The Exchange server only accepts Windows (NTLM) sign-in, which Singularity cannot check yet")))
+        }
+        return .Err(refusedPassword())
+    }
+    if probe.Status() != 200 || !strings.Contains(probe.Body(), "NoError") {
+        return .Err(kit.AccountsFault("PROTOCOL", i18n.Fill1(kit.Tr("The Exchange server answered HTTP %u"), format.U32(probe.Status()))))
+    }
+    record.SetServer(ews)
+    record.Endpoints().Set("ews", strings.Copy(ews))
+    record.Endpoints().Set("calendar-api", "ews")
+    record.Endpoints().Set("dav-user", strings.Copy(user))
+    record.SetCapabilities(cells.TextsOf(["calendar"]))
+    .Ok(true)
+}

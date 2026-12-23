@@ -1,0 +1,238 @@
+package main
+
+import sinty.cells
+import sinty.services
+import sinty.values
+import sit.gio as gio
+import std.text as strings
+
+fn check(ok bool, label String) void {
+    if !ok { panic(label) }
+}
+
+fn entryOf(id String, name String, folder bool, export String) services.CloudEntry {
+    services.CloudEntry {
+        Id = strings.Copy(id)
+        ParentId = ""
+        Name = strings.Copy(name)
+        IsFolder = folder
+        Size = -1
+        Modified = 0
+        ContentType = strings.Copy(export)
+        Etag = ""
+        ExportType = strings.Copy(export)
+    }
+}
+
+fn plainEntry(id String, name String) services.CloudEntry { entryOf(id, name, false, "") }
+
+fn freshFolder() String {
+    const folder = values.JoinPath([values.TemporaryDirectory(), "cloud-mount-test-" + values.NewUuid()])
+    discard gio.MkdirWithParents(folder, 448)
+    folder
+}
+
+fn writeText(path String, content String) void {
+    const done = values.WriteFile(path, values.OctetsOfText(content)) else problem { panic(problem.Message) }
+    discard done
+}
+
+fn readText(path String) String {
+    const data = values.ReadFile(path) else problem {
+        discard problem
+        return ""
+    }
+    data.Text()
+}
+
+fn repeated(letter String, count i32) String {
+    const out = cells.NewWriter()
+    var index i32 = 0
+    while index < count {
+        out.Append(letter)
+        index += 1
+    }
+    out.Text()
+}
+
+fn listOf(entries [services.CloudEntry]) cells.List<services.CloudEntry> {
+    const list = entryList()
+    for entry in entries { list.Add(entry.Clone()) }
+    list
+}
+
+fn nameOf(named cells.List<NamedEntry>, id String) String {
+    for one in named.Items() {
+        if one.Entry.Id == id return strings.Copy(one.Name)
+    }
+    ""
+}
+
+test "names that a disk can hold" {
+    check(NamesSanitize("a/b") == "a_b", "slash replaced")
+    check(NamesSanitize("") == "_", "empty name")
+    check(NamesSanitize(".") == "_.", "dot")
+    check(NamesSanitize("..") == "_..", "dot dot")
+    check(NamesSanitize("tab\there") == "tab_here", "control characters")
+    check(NamesSanitize("Città ok.txt") == "Città ok.txt", "unicode kept")
+    check(cells.Length(NamesSanitize(repeated("x", 300))) == 255, "long names cut to 255 bytes")
+}
+
+test "numbers for names used twice" {
+    check(NamesNumbered("Report.odt", 2, false) == "Report (2).odt", "file keeps extension")
+    check(NamesNumbered("Photos.2024", 3, true) == "Photos.2024 (3)", "folder has no extension")
+    check(NamesNumbered("README", 2, false) == "README (2)", "no extension")
+    check(NamesNumbered(".hidden", 2, false) == ".hidden (2)", "dot file")
+}
+
+test "names stay the same whatever the order of the listing" {
+    const named = NamesAssign(listOf([
+        plainEntry("id-b", "Report.odt"), plainEntry("id-a", "Report.odt"), plainEntry("id-c", "Report (2).odt"), plainEntry("id-d", "a/b.txt")
+    ]))
+    check(nameOf(named, "id-a") == "Report.odt", "lowest id keeps the name")
+    check(nameOf(named, "id-c") == "Report (2).odt", "real name wins over a generated one")
+    check(nameOf(named, "id-b") == "Report (3).odt", "duplicate gets the next free number")
+    check(nameOf(named, "id-d") == "a_b.txt", "sanitized")
+    const again = NamesAssign(listOf([
+        plainEntry("id-a", "Report.odt"), plainEntry("id-c", "Report (2).odt"), plainEntry("id-d", "a/b.txt"), plainEntry("id-b", "Report.odt")
+    ]))
+    for one in again.Items() { check(nameOf(named, one.Entry.Id) == one.Name, "stable across listing order: " + one.Name) }
+}
+
+test "documents of the provider become Office files" {
+    const document = NamesApplyExport(entryOf("g1", "Plan.odt", false, "application/vnd.oasis.opendocument.text"))
+    check(document.Name == "Plan.docx", "document becomes docx")
+    check(document.ExportType == NamesDocx() && document.ContentType == NamesDocx(), "docx type")
+    const sheet = NamesApplyExport(entryOf("g2", "Budget.ods", false, "application/vnd.oasis.opendocument.spreadsheet"))
+    check(sheet.Name == "Budget.xlsx", "spreadsheet becomes xlsx")
+    const slides = NamesApplyExport(entryOf("g3", "Deck.odp", false, "application/vnd.oasis.opendocument.presentation"))
+    check(slides.Name == "Deck.pptx", "presentation becomes pptx")
+    const drawing = NamesApplyExport(entryOf("g4", "Sketch.svg", false, "image/svg+xml"))
+    check(drawing.Name == "Sketch.svg", "drawings stay svg")
+    const plain = NamesApplyExport(plainEntry("f1", "notes.odt"))
+    check(plain.Name == "notes.odt", "ordinary files untouched")
+    check(NamesRemoteName("Plan v2.docx", .Some(document.Clone())) == "Plan v2", "rename strips the export extension")
+    check(NamesRemoteName("Plan v2", .Some(document.Clone())) == "Plan v2", "rename without extension")
+    check(NamesRemoteName("x.docx", .Some(plain.Clone())) == "x.docx", "ordinary rename untouched")
+    check(NamesIsReserved(".Trash-1000", true) && !NamesIsReserved(".Trash-1000", false), "trash folders refused at the top only")
+}
+
+test "the table of files and folders" {
+    const table = NewNodeTable(entryOf("root", "Drive", true, ""))
+    const docs = table.Add(NodeTableRoot(), "Documents", true, .Some(entryOf("d1", "Documents", true, "")))
+    const report = table.Add(docs.Ino(), "Report.odt", false, .Some(plainEntry("f1", "Report.odt")))
+    check(table.Child(NodeTableRoot(), "Documents").Same(docs), "lookup by name")
+    check(table.Get(report.Ino()).Same(report), "lookup by inode")
+    check(table.PathOf(report) == "/Documents/Report.odt", "path of a file")
+    check(table.Resolve("/Documents/Report.odt").Same(report), "resolve a path")
+    check(table.Resolve("Documents/../Documents/Report.odt").Same(report), "resolve with dot dot")
+    check(table.Resolve("/Documents/missing").IsNull(), "missing path")
+    check(report.Ino() != docs.Ino() && docs.Ino() != NodeTableRoot(), "unique inodes")
+    table.Rename(report, docs.Ino(), "Final.odt")
+    check(table.Child(docs.Ino(), "Report.odt").IsNull() && table.Child(docs.Ino(), "Final.odt").Same(report), "rename")
+    check(table.PathOf(report) == "/Documents/Final.odt", "path after rename")
+    const other = table.Add(docs.Ino(), "Other.odt", false, .None)
+    table.Rename(other, docs.Ino(), "Final.odt")
+    check(report.Deleted() && table.Child(docs.Ino(), "Final.odt").Same(other), "rename over replaces the target")
+    const sub = table.Add(docs.Ino(), "Sub", true, .Some(entryOf("d2", "Sub", true, "")))
+    const deep = table.Add(sub.Ino(), "deep.txt", false, .Some(plainEntry("f2", "deep.txt")))
+    check(table.Descendants(docs).Size() == 3, "descendants")
+    const children = table.Children(docs.Ino())
+    check(children.Size() == 2 && children.At(0).Name() == "Final.odt" && children.At(1).Name() == "Sub", "children sorted")
+    table.Remove(docs)
+    check(table.Get(deep.Ino()).IsNull() && table.Get(sub.Ino()).IsNull() && table.Child(NodeTableRoot(), "Documents").IsNull(), "remove is recursive")
+    check(table.Size() == 1, "only the root is left")
+}
+
+test "content kept for later survives a restart" {
+    const folder = freshFolder()
+    const cache = NewContentCache(folder, 1000)
+    const path = cache.PreparePath("file-1")
+    check(strings.StartsWith(path, folder + "/data/"), "content under data")
+    check(!cache.HasContent("file-1"), "nothing yet")
+    writeText(path, "hello")
+    cache.Commit("file-1", "v1", 5)
+    check(cache.HasContent("file-1") && cache.Lookup("file-1").Version() == "v1", "committed")
+    cache.SetPinned("file-1", true)
+    cache.SetDirty("pending:x", true, "parent-id", "new.txt")
+    writeText(cache.PreparePath("pending:x"), "new")
+    cache.Save()
+    const reloaded = NewContentCache(folder, 1000)
+    check(reloaded.HasContent("file-1") && reloaded.IsPinned("file-1"), "pinned survives a restart")
+    const dirty = reloaded.DirtyRecords()
+    check(dirty.Size() == 1 && dirty.At(0).RemoteParent() == "parent-id" && dirty.At(0).RemoteName() == "new.txt", "dirty survives a restart")
+    reloaded.Rekey("pending:x", "real-id")
+    check(reloaded.Lookup("pending:x").IsNull() && !reloaded.Lookup("real-id").IsNull(), "rekey moves the record")
+    check(readText(reloaded.FilePath("real-id")) == "new", "rekey moves the content")
+    reloaded.Save()
+    removeTree(folder)
+}
+
+test "the oldest content makes room" {
+    const folder = freshFolder()
+    const cache = NewContentCache(folder, 250)
+    for key in ["a", "b", "c", "d"] {
+        writeText(cache.PreparePath(key), repeated("x", 100))
+        cache.Commit(key, "v", 100)
+    }
+    cache.Touch("a")
+    cache.SetPinned("b", true)
+    const evicted = cache.Evict(fn(key String) bool { key == "c" })
+    check(evicted.Size() == 2 && evicted.Contains("d"), "least recently used goes first")
+    check(!cache.HasContent("a"), "older unpinned content is evicted next")
+    check(cache.HasContent("b"), "pinned is kept")
+    check(cache.HasContent("c"), "open file is kept")
+    check(!values.FileExists(cache.FilePath("d")), "evicted content is deleted")
+    check(cache.TotalSize() <= 250, "under the limit")
+    cache.SetDirty("c", true, "", "")
+    cache.SetLimit(0)
+    discard cache.Evict(fn(key String) bool { false })
+    check(cache.HasContent("b") && cache.HasContent("c"), "pinned and dirty survive a full eviction")
+    cache.Save()
+    removeTree(folder)
+}
+
+test "folders that move and listings that are kept" {
+    const folder = freshFolder()
+    const cache = NewContentCache(folder, 1048576)
+    for key in ["/Docs/a.txt", "/Docs/Sub/b.txt", "/Other/c.txt"] {
+        writeText(cache.PreparePath(key), "a")
+        cache.Commit(key, "1", 1)
+    }
+    cache.RekeyPrefix("/Docs/", "/Papers/")
+    check(cache.HasContent("/Papers/a.txt") && cache.HasContent("/Papers/Sub/b.txt"), "prefix rekey")
+    check(!cache.HasContent("/Docs/a.txt") && cache.HasContent("/Other/c.txt"), "other keys untouched")
+    var entry = plainEntry("/Papers/a.txt", "a.txt")
+    entry.Size = 1
+    entry.Etag = "\"etag\""
+    entry.Modified = 1700000000
+    cache.StoreListing("/Papers/", listOf([entry.Clone(), entryOf("/Papers/Sub/", "Sub", true, "")]))
+    cache.Save()
+    const reloaded = NewContentCache(folder, 1048576)
+    const back = reloaded.LoadListing("/Papers/") else { panic("listing survives a restart") }
+    check(back.Size() == 2, "both entries are back")
+    const first = back.At(0)
+    check(first.Name == "a.txt" && first.Etag == "\"etag\"" && first.Size == 1 && first.Modified == 1700000000, "entry fields")
+    check(back.At(1).IsFolder, "folder flag")
+    check(reloaded.LoadListing("/missing/").IsNone(), "unknown listing")
+    reloaded.Remove("/Papers/a.txt")
+    check(!reloaded.HasContent("/Papers/a.txt"), "remove")
+    reloaded.Save()
+    removeTree(folder)
+}
+
+test "removing a tree leaves what links lead to" {
+    const folder = freshFolder()
+    const kept = freshFolder()
+    writeText(values.JoinPath([strings.Copy(kept), "mine.txt"]), "mine")
+    check(MakeSymlink(kept, values.JoinPath([strings.Copy(folder), "link"])), "link made")
+    removeTree(folder)
+    check(!values.FileExists(folder), "the tree is gone")
+    check(readText(values.JoinPath([strings.Copy(kept), "mine.txt"])) == "mine", "the linked folder is untouched")
+    removeTree(kept)
+}
+
+test "places in the table of mounts" {
+    check(MountPointText("/run/user/1000/my\\040drive") == "/run/user/1000/my drive", "space")
+    check(MountPointText("/a\\134b") == "/a\\b", "backslash")
+}

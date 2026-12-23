@@ -1,0 +1,744 @@
+package main
+
+import accountskit as kit
+import sinty.appcore
+import sinty.cells
+import sinty.fibers
+import sinty.i18n
+import sinty.values
+import sit.gio as gio
+import std.format
+import std.text as strings
+
+/// A change the service tells to whoever listens.
+enum ServiceEvent {
+    AccountAdded(String)
+    AccountRemoved(String)
+    AccountChanged(String)
+    NeedsAttention(String, String)
+    SignInFinished(String, String, String)
+}
+
+/// A token for a server and for how many seconds it is good.
+struct AccessToken {
+    Token String
+    ExpiresIn i32
+}
+
+/// What a client signs in to a server with.
+struct Credentials {
+    Username String
+    Secret String
+    Mechanism String
+}
+
+/// A browser sign-in that waits for its answer.
+struct StartedSignIn {
+    FlowId String
+    Url String
+}
+
+struct serviceData {
+    store AccountStore
+    flows cells.Map<String, SignInFlow>
+    tokens cells.Map<String, String>
+    expiry cells.Map<String, i64>
+    refreshing cells.Set<String>
+    revisions cells.Map<String, u32>
+    mailProbed cells.Set<String>
+    events cells.Signal<ServiceEvent>
+    touched cells.Signal<bool>
+}
+
+/// The accounts service. Clones are the same service.
+struct Service implements cells.Handle<Service> {
+    cell cells.Cell<serviceData>
+
+    fn Clone(self) Service { Service { cell = self.cell.Clone() } }
+
+    fn Same(self, other Service) bool { self.cell.Same(other.cell) }
+
+    fn IsNull(self) bool { self.cell.IsNull() }
+
+    fn store(self) AccountStore { cells.Read(self.cell, fn(data serviceData) AccountStore { data.store.Clone() }) }
+
+    fn flows(self) cells.Map<String, SignInFlow> { cells.Read(self.cell, fn(data serviceData) cells.Map<String, SignInFlow> { data.flows.Clone() }) }
+
+    fn tokens(self) cells.Map<String, String> { cells.Read(self.cell, fn(data serviceData) cells.Map<String, String> { data.tokens.Clone() }) }
+
+    fn expiry(self) cells.Map<String, i64> { cells.Read(self.cell, fn(data serviceData) cells.Map<String, i64> { data.expiry.Clone() }) }
+
+    fn refreshing(self) cells.Set<String> { cells.Read(self.cell, fn(data serviceData) cells.Set<String> { data.refreshing.Clone() }) }
+
+    fn revisions(self) cells.Map<String, u32> { cells.Read(self.cell, fn(data serviceData) cells.Map<String, u32> { data.revisions.Clone() }) }
+
+    fn mailProbed(self) cells.Set<String> { cells.Read(self.cell, fn(data serviceData) cells.Set<String> { data.mailProbed.Clone() }) }
+
+    fn events(self) cells.Signal<ServiceEvent> { cells.Read(self.cell, fn(data serviceData) cells.Signal<ServiceEvent> { data.events.Clone() }) }
+
+    fn touchedSignal(self) cells.Signal<bool> { cells.Read(self.cell, fn(data serviceData) cells.Signal<bool> { data.touched.Clone() }) }
+
+    fn OnEvent(self, $handler fn(ServiceEvent) void) void { discard self.events().Connect($handler) }
+
+    fn OnTouched(self, $handler fn() void) void {
+        discard self.touchedSignal().Connect(fn(now bool) void capture($handler) { handler() })
+    }
+
+    fn touch(self) void { self.touchedSignal().Emit(true) }
+
+    fn tell(self, $event ServiceEvent) void { self.events().Emit(event) }
+
+    /// Tells if a sign-in or a token request is under way.
+    fn Busy(self) bool { self.flows().Size() > 0 || self.refreshing().Size() > 0 }
+
+    /// Returns a number that changes whenever the credentials of an account stop being valid.
+    fn Revision(self, id String) u32 {
+        const known = self.revisions().Get(id) else { return 0 }
+        known
+    }
+
+    fn revise(self, id String) void {
+        const next = self.Revision(id) + 1
+        self.revisions().Set(id, next)
+    }
+
+    fn required(self, id String) Result<AccountRecord, values.Fault> {
+        self.touch()
+        const found = self.store().Find(id)
+        if found.IsNull() return .Err(kit.AccountsFault("NOT_FOUND", i18n.Fill1(kit.Tr("There is no account %s"), id)))
+        .Ok(found)
+    }
+
+    fn persist(self) Result<bool, values.Fault> {
+        const saved = self.store().Save() else fault {
+            return .Err(kit.AccountsFault("UNAVAILABLE", i18n.Fill1(kit.Tr("Can't save the account list: %s"), fault.Message)))
+        }
+        .Ok(saved)
+    }
+
+    fn saveQuietly(self) void {
+        const saved = self.store().Save() else fault {
+            values.Warn(fault.Message)
+            return
+        }
+        discard saved
+    }
+
+    /// Returns the account when it offers that use and its credentials are still those of the revision.
+    fn requireCredentials(self, id String, capability String, revision Option<u32>) Result<AccountRecord, values.Fault> {
+        const record = self.required(id) else fault { return .Err(fault) }
+        if capability == "mail-graph" && (record.Provider() != "microsoft" || record.Auth() != "oauth2") {
+            return .Err(kit.AccountsFault("INVALID", kit.Tr("This account does not offer Microsoft Graph mail")))
+        }
+        const use = if capability == "mail-graph" { "mail" } else { strings.Copy(capability) }
+        const stale = match revision {
+            Some(known): known != self.Revision(id)
+            None: false
+        }
+        if !record.HasCapability(use) || !record.Enabled().Contains(use) || stale {
+            return .Err(kit.AccountsFault("INVALID", i18n.Fill1(kit.Tr("This account does not offer %s"), use)))
+        }
+        .Ok(record)
+    }
+
+    fn markAttention(self, record AccountRecord, reason String) void {
+        if record.Attention() == reason return
+        record.SetAttention(reason)
+        self.saveQuietly()
+        self.tell(.NeedsAttention(record.IdValue(), strings.Copy(reason)))
+        self.tell(.AccountChanged(record.IdValue()))
+    }
+
+    fn clearAttention(self, record AccountRecord) void {
+        if record.Attention() == "" return
+        record.SetAttention("")
+        self.saveQuietly()
+        self.tell(.AccountChanged(record.IdValue()))
+    }
+
+    fn ListAccounts(self) cells.List<cells.Map<String, appcore.Variant>> {
+        self.touch()
+        const found = cells.Handles<cells.Map<String, appcore.Variant>>()
+        for record in self.store().Accounts().Items() { found.Add(record.ToVariant(FindProvider(record.Provider()))) }
+        found
+    }
+
+    fn ListProviders(self) cells.List<cells.Map<String, appcore.Variant>> {
+        self.touch()
+        const found = cells.Handles<cells.Map<String, appcore.Variant>>()
+        for provider in AllProviders().Items() {
+            if provider.Auth() != "oauth2" {
+                found.Add(provider.ToVariant(true, NoOAuthClient()))
+                continue
+            }
+            const client = OAuthConfigLoad(provider.IdValue())
+            found.Add(provider.ToVariant(client.Configured(), client))
+        }
+        found
+    }
+
+    fn keepToken(self, key String, token String, until i64) void {
+        self.tokens().Set(key, strings.Copy(token))
+        self.expiry().Set(key, until)
+    }
+
+    fn dropTokens(self, id String) void {
+        for key in self.tokens().Keys().Items() {
+            if strings.StartsWith(key, id + "|") { self.dropToken(key) }
+        }
+    }
+
+    fn dropToken(self, key String) void {
+        discard self.tokens().Unset(key)
+        discard self.expiry().Unset(key)
+    }
+
+    /// Returns a token for one use of an account, asking the provider for a fresh one when needed.
+    fn GetAccessToken(self, id String, capability String, refresh bool) Result<AccessToken, values.Fault> {
+        const record = self.requireCredentials(id, capability, .None) else fault { return .Err(fault) }
+        if record.Auth() != "oauth2" return .Err(kit.AccountsFault("INVALID", i18n.Fill1(kit.Tr("%s does not use tokens"), record.Identity())))
+        const revision = self.Revision(id)
+        const resource = ResourceFor(record.Provider(), capability)
+        const key = id + "|" + resource
+        if refresh { self.dropToken(key) }
+        while self.refreshing().Contains(key) { fibers.Sleep(50) }
+        const still = self.requireCredentials(id, capability, .Some(revision)) else fault { return .Err(fault) }
+        discard still
+        const now = nowSeconds()
+        const until = self.expiry().Get(key) else { i64.From(0) }
+        if self.tokens().Has(key) && until > now + 30 {
+            return .Ok(AccessToken { Token = self.tokens().At(key) ExpiresIn = values.IntOfI64(until - now) })
+        }
+        discard self.refreshing().Add(key)
+        const answer = self.refreshToken(record, capability, resource, key, revision)
+        discard self.refreshing().Remove(key)
+        answer
+    }
+
+    fn refreshToken(self, record AccountRecord, capability String, resource String, key String, revision u32) Result<AccessToken, values.Fault> {
+        const id = record.IdValue()
+        const kept = LookupSecret(id, "refresh-token") else fault { return .Err(fault) }
+        const first = self.requireCredentials(id, capability, .Some(revision)) else fault { return .Err(fault) }
+        discard first
+        const secret = cells.OrEmpty(kept)
+        if secret == "" {
+            self.markAttention(record, "reauth")
+            return .Err(kit.AccountsFault("NEEDS_REAUTH", i18n.Fill1(kit.Tr("Sign in to %s again in Settings"), record.Identity())))
+        }
+        const client = OAuthConfigForAccount(record.Provider(), record.Endpoints())
+        if !client.Configured() return .Err(notRegistered(record.Provider()))
+        const scope = if record.Provider() == "microsoft" { ScopesFor("microsoft", resource, record.Endpoint("granted-scopes", "")) } else { "" }
+        const fresh = NewTokenClient().Refresh(client, secret, .Some(scope)) else fault {
+            if kit.IsAccountsFault(fault, "NEEDS_REAUTH") {
+                const now = self.requireCredentials(id, capability, .Some(revision)) else gone { return .Err(gone) }
+                discard now
+                self.markAttention(record, "reauth")
+            }
+            return .Err(fault)
+        }
+        const second = self.requireCredentials(id, capability, .Some(revision)) else fault { return .Err(fault) }
+        discard second
+        if fresh.RefreshToken() != "" && fresh.RefreshToken() != secret {
+            const stored = StoreSecret(record, "refresh-token", fresh.RefreshToken()) else fault { return .Err(fault) }
+            discard stored
+        }
+        const third = self.requireCredentials(id, capability, .Some(revision)) else fault { return .Err(fault) }
+        discard third
+        const life = lifeOf(fresh)
+        self.keepToken(key, fresh.AccessToken(), nowSeconds() + i64.From(life))
+        self.clearAttention(record)
+        if resource == "mail" && LegacyImapMail(record) && self.mailProbed().Add(id) {
+            const current = if fresh.RefreshToken() != "" { fresh.RefreshToken() } else { secret }
+            const owner = self.Clone()
+            const moved = record.Clone()
+            fibers.Start(fn() void capture($owner, $moved, $client, $current, revision) { discard owner.MigrateMail(moved, client, current, revision) })
+        }
+        .Ok(AccessToken { Token = fresh.AccessToken() ExpiresIn = life })
+    }
+
+    /// Moves an account that reads mail over IMAP to Microsoft Graph when the person already allowed it.
+    fn MigrateMail(self, record AccountRecord, client OAuthClient, refreshToken String, revision u32) bool {
+        const moved = self.migrated(record, client, refreshToken, revision) else fault {
+            values.Debug(record.IdValue() + " keeps IMAP mail: " + fault.Message)
+            return false
+        }
+        moved
+    }
+
+    fn migrated(self, record AccountRecord, client OAuthClient, refreshToken String, revision u32) Result<bool, values.Fault> {
+        const id = record.IdValue()
+        const fresh = NewTokenClient().Refresh(client, refreshToken, .Some(ScopesFor("microsoft", "graph-mail", record.Endpoint("granted-scopes", "")))) else fault { return .Err(fault) }
+        const present = self.store().Find(id)
+        if present.IsNull() || !present.Same(record) || revision != self.Revision(id) || !LegacyImapMail(record) return .Ok(false)
+        if fresh.Scope() != "" { MergeGranted(record, fresh.Scope()) }
+        if fresh.RefreshToken() != "" && fresh.RefreshToken() != refreshToken {
+            const stored = StoreSecret(record, "refresh-token", fresh.RefreshToken()) else fault { return .Err(fault) }
+            discard stored
+        }
+        self.keepToken(id + "|graph-mail", fresh.AccessToken(), nowSeconds() + i64.From(lifeOf(fresh)))
+        UseGraphMail(record)
+        const saved = self.persist() else fault { return .Err(fault) }
+        discard saved
+        self.tell(.AccountChanged(id))
+        .Ok(true)
+    }
+
+    fn GetCredentials(self, id String, capability String) Result<Credentials, values.Fault> {
+        const record = self.requireCredentials(id, capability, .None) else fault { return .Err(fault) }
+        const revision = self.Revision(id)
+        if record.Auth() == "oauth2" {
+            const token = self.GetAccessToken(id, capability, false) else fault { return .Err(fault) }
+            const still = self.requireCredentials(id, capability, .Some(revision)) else fault { return .Err(fault) }
+            discard still
+            const user = if capability == "mail" { record.Endpoint("imap-user", record.Identity()) } else { record.Identity() }
+            return .Ok(Credentials { Username = user Secret = token.Token Mechanism = "oauth2" })
+        }
+        const kept = LookupSecret(id, "password") else fault { return .Err(fault) }
+        const still = self.requireCredentials(id, capability, .Some(revision)) else fault { return .Err(fault) }
+        discard still
+        const password = kept else {
+            self.markAttention(record, "reauth")
+            return .Err(kit.AccountsFault("NEEDS_REAUTH", i18n.Fill1(kit.Tr("The password of %s is missing. Enter it again in Settings."), record.Identity())))
+        }
+        .Ok(Credentials {
+            Username = record.Endpoint(if capability == "mail" { "imap-user" } else { "dav-user" }, record.Identity())
+            Secret = password
+            Mechanism = if record.Endpoint("auth-scheme", "") == "ntlm" { "ntlm" } else { "password" }
+        })
+    }
+
+    fn SetCapabilityEnabled(self, id String, capability String, enabled bool) Result<bool, values.Fault> {
+        const record = self.required(id) else fault { return .Err(fault) }
+        if capability == MicrosoftImapFallback() return self.setImapFallback(record, enabled)
+        if !record.HasCapability(capability) {
+            return .Err(kit.AccountsFault("INVALID", i18n.Fill2(kit.Tr("%s does not offer %s"), record.Identity(), capability)))
+        }
+        if enabled && record.Auth() == "oauth2" && !Granted(record, capability) {
+            const shown = if capability == "videos" { "YouTube" } else { strings.Copy(capability) }
+            return self.askConsent(record, capability, i18n.Fill2(kit.Tr("Sign in to %s again to allow %s"), record.Identity(), shown))
+        }
+        if enabled != record.Enabled().Contains(capability) {
+            self.revise(id)
+            self.dropTokens(id)
+        }
+        record.EnableCapability(capability, enabled)
+        self.saveChange(id)
+    }
+
+    fn saveChange(self, id String) Result<bool, values.Fault> {
+        const saved = self.persist() else fault { return .Err(fault) }
+        discard saved
+        self.tell(.AccountChanged(strings.Copy(id)))
+        .Ok(true)
+    }
+
+    fn askConsent(self, record AccountRecord, capability String, message String) Result<bool, values.Fault> {
+        record.Endpoints().Set("pending-consent", strings.Copy(capability))
+        const saved = self.persist() else fault { return .Err(fault) }
+        discard saved
+        self.markAttention(record, "consent")
+        .Err(kit.AccountsFault("NEEDS_REAUTH", message))
+    }
+
+    fn setImapFallback(self, record AccountRecord, enabled bool) Result<bool, values.Fault> {
+        if record.Provider() != "microsoft" || record.Auth() != "oauth2" || !record.HasCapability("mail") {
+            return .Err(kit.AccountsFault("INVALID", i18n.Fill1(kit.Tr("%s does not offer IMAP and SMTP as a fallback"), record.Identity())))
+        }
+        if enabled && !ImapGranted(record) {
+            return self.askConsent(record, MicrosoftImapFallback(), i18n.Fill1(kit.Tr("Sign in to %s again to allow IMAP and SMTP"), record.Identity()))
+        }
+        if enabled {
+            UseImapMail(record)
+        } else {
+            UseGraphMail(record)
+            if record.Endpoint("pending-consent", "") == MicrosoftImapFallback() {
+                discard record.Endpoints().Unset("pending-consent")
+                if record.Attention() == "consent" { record.SetAttention("") }
+            }
+        }
+        self.revise(record.IdValue())
+        self.dropTokens(record.IdValue())
+        self.saveChange(record.IdValue())
+    }
+
+    fn SetDisplayName(self, id String, name String) Result<bool, values.Fault> {
+        const record = self.required(id) else fault { return .Err(fault) }
+        record.SetDisplayName(cells.Strip(name))
+        self.saveChange(id)
+    }
+
+    fn RemoveAccount(self, id String) Result<bool, values.Fault> {
+        const record = self.required(id) else fault { return .Err(fault) }
+        discard self.store().Accounts().Remove(record)
+        const saved = self.persist() else fault { return .Err(fault) }
+        discard saved
+        ClearSecrets(id)
+        self.dropTokens(id)
+        deleteTree(values.JoinPath([values.UserDataDirectory(), "singularity", "accounts", strings.Copy(id)]))
+        deleteTree(values.JoinPath([values.UserCacheDirectory(), "singularity", "cloud-files", strings.Copy(id)]))
+        self.tell(.AccountRemoved(strings.Copy(id)))
+        .Ok(true)
+    }
+
+    fn AddAccount(self, provider String, settings appcore.Variant, secret String) Result<String, values.Fault> {
+        self.touch()
+        const record = PrepareAccount(provider, settings, secret) else fault { return .Err(fault) }
+        if !self.store().FindIdentity(record.Provider(), record.Identity(), record.Server()).IsNull() {
+            return .Err(kit.AccountsFault("INVALID", i18n.Fill1(kit.Tr("%s is already added"), record.Identity())))
+        }
+        record.SetIdValue(self.store().NewId())
+        record.SetCreated(nowSeconds())
+        record.SetEnabled(DefaultEnabled(record.Provider(), record.Capabilities()))
+        const stored = StoreSecret(record, "password", secret) else fault { return .Err(fault) }
+        discard stored
+        self.store().Accounts().Add(record)
+        const saved = self.persist() else fault { return .Err(fault) }
+        discard saved
+        self.tell(.AccountAdded(record.IdValue()))
+        .Ok(record.IdValue())
+    }
+
+    fn UpdatePassword(self, id String, secret String) Result<bool, values.Fault> {
+        const record = self.required(id) else fault { return .Err(fault) }
+        if record.Auth() != "password" {
+            return .Err(kit.AccountsFault("INVALID", i18n.Fill1(kit.Tr("%s signs in through the browser"), record.Identity())))
+        }
+        const provider = record.Provider()
+        const mail = provider == "imap" || provider == "proton" || provider == "google"
+        const settings = appcore.NewVariantBuilder("a{sv}")
+        addSetting(settings, "email", record.Endpoint("mail-address", record.Identity()))
+        addSetting(settings, "username", record.Endpoint(if mail { "imap-user" } else { "dav-user" }, record.Identity()))
+        addSetting(settings, "server", if provider == "exchange" { record.Endpoint("ews", "") } else { record.Server() })
+        for name in ["imap-host", "imap-port", "imap-security", "smtp-host", "smtp-port", "smtp-security"] {
+            if record.Endpoints().Has(name) { addSetting(settings, name, record.Endpoints().At(name)) }
+        }
+        if record.Endpoint("tls-accept-invalid", "") == "true" { settings.AddEntry(appcore.VariantString("accept-invalid-tls"), appcore.VariantBoolean(true)) }
+        const checked = PrepareAccount(provider, settings.End(), secret) else fault { return .Err(fault) }
+        discard checked
+        const stored = StoreSecret(record, "password", secret) else fault { return .Err(fault) }
+        discard stored
+        self.clearAttention(record)
+        self.tell(.AccountChanged(strings.Copy(id)))
+        .Ok(true)
+    }
+
+    fn flowFor(self, provider String, settings appcore.Variant, existing AccountRecord) Result<SignInFlow, values.Fault> {
+        const known = if existing.IsNull() { "" } else { existing.Server() }
+        match provider {
+            "sinty": {
+                const issuer = NormalizeServer(settingOf(settings, "server", known))
+                if issuer == "" return .Err(kit.AccountsFault("INVALID", kit.Tr("Enter the address of your organization")))
+                const client = OAuthConfigDiscoverSinty(issuer) else fault { return .Err(fault) }
+                const flow = NewOAuthFlow(provider, client)
+                flow.SetAcr(settingOf(settings, "acr", ""))
+                return .Ok(flow.base.Clone())
+            }
+            "google" | "microsoft" | "spotify": {
+                const flow = NewOAuthFlow(provider, OAuthConfigLoad(provider))
+                if provider != "spotify" { flow.SetCapabilities(wantedCapabilities(provider, settings, existing)) }
+                return .Ok(flow.base.Clone())
+            }
+            "nextcloud": {
+                const server = NormalizeServer(settingOf(settings, "server", known))
+                if server == "" return .Err(kit.AccountsFault("INVALID", kit.Tr("Enter the server address")))
+                const trusting = settingOf(settings, "accept-invalid-tls", "") == "true" || (!existing.IsNull() && existing.Endpoint("tls-accept-invalid", "") == "true")
+                return .Ok(NewNextcloudFlow(server, trusting).base.Clone())
+            }
+            _: {
+                return .Err(kit.AccountsFault("INVALID", i18n.Fill1(kit.Tr("Accounts of type %s do not sign in through the browser"), provider)))
+            }
+        }
+    }
+
+    fn BeginSignIn(self, provider String, settings appcore.Variant) Result<StartedSignIn, values.Fault> {
+        self.touch()
+        const again = settingOf(settings, "account", "")
+        var existing = NoAccountRecord()
+        if again != "" {
+            const found = self.required(again) else fault { return .Err(fault) }
+            existing = found
+        }
+        const flow = self.flowFor(provider, settings, existing) else fault { return .Err(fault) }
+        flow.SetReauthId(again)
+        const url = flow.Start() else fault { return .Err(fault) }
+        const id = flow.IdValue()
+        self.flows().Set(id, flow.Clone())
+        const owner = self.Clone()
+        const watched = flow.Clone()
+        discard flow.OnCompleted(fn(result SignInResult, problem String) void capture($owner, $watched) {
+            discard owner.flows().Unset(watched.IdValue())
+            const keeper = owner.Clone()
+            const ended = watched.Clone()
+            const answer = result.Clone()
+            const told = strings.Copy(problem)
+            fibers.Start(fn() void capture($keeper, $ended, $answer, $told) { keeper.completeFlow(ended, answer, told) })
+        })
+        .Ok(StartedSignIn { FlowId = id Url = url })
+    }
+
+    /// Returns the program that shows sign-in pages, empty when it is not installed.
+    fn GetSignInHelper(self) String {
+        self.touch()
+        const given = values.EnvironmentText("SINGULARITY_ACCOUNTS_SIGNIN") else { "" }
+        if given != "" && values.IsExecutable(given) return given
+        const program = gio.FileReadLink("/proc/self/exe") else { return "" }
+        const helper = values.JoinPath([values.DirectoryName(program), "singularity-accounts-signin"])
+        if values.IsExecutable(helper) return helper
+        ""
+    }
+
+    fn CompleteSignIn(self, flowId String, address String) Result<bool, values.Fault> {
+        self.touch()
+        const flow = self.flows().Get(flowId) else { NoSignInFlow() }
+        if flow.IsNull() || !flow.IsOAuthFlow() {
+            return .Err(kit.AccountsFault("NOT_FOUND", i18n.Fill1(kit.Tr("There is no browser sign-in %s waiting"), flowId)))
+        }
+        flow.AsOAuthFlow().CompleteFromAddress(address)
+    }
+
+    fn CancelSignIn(self, flowId String) Result<bool, values.Fault> {
+        self.touch()
+        const flow = self.flows().Get(flowId) else { NoSignInFlow() }
+        if flow.IsNull() return .Err(kit.AccountsFault("NOT_FOUND", i18n.Fill1(kit.Tr("There is no sign-in %s"), flowId)))
+        flow.Cancel()
+        .Ok(true)
+    }
+
+    fn completeFlow(self, flow SignInFlow, result SignInResult, problem String) void {
+        self.touch()
+        if result.IsNull() {
+            self.tell(.SignInFinished(flow.IdValue(), "", if problem != "" { strings.Copy(problem) } else { kit.Tr("The sign-in failed.") }))
+            return
+        }
+        const id = self.finishFlow(flow, result) else fault {
+            self.tell(.SignInFinished(flow.IdValue(), "", strings.Copy(fault.Message)))
+            return
+        }
+        self.tell(.SignInFinished(flow.IdValue(), id, ""))
+    }
+
+    fn finishFlow(self, flow SignInFlow, result SignInResult) Result<String, values.Fault> {
+        if flow.Provider() == "nextcloud" return self.finishNextcloud(flow.AsNextcloudFlow(), result)
+        self.finishOAuth(flow, result)
+    }
+
+    fn knownAccount(self, flow SignInFlow, identity String, server String) Result<AccountRecord, values.Fault> {
+        if flow.ReauthId() == "" return .Ok(self.store().FindIdentity(flow.Provider(), identity, server))
+        const record = self.required(flow.ReauthId()) else fault { return .Err(fault) }
+        if values.Down(record.Identity()) != values.Down(identity) {
+            return .Err(kit.AccountsFault("INVALID", i18n.Fill2(kit.Tr("You signed in as %s, but this account is %s."), identity, record.Identity())))
+        }
+        .Ok(record)
+    }
+
+    fn finishOAuth(self, flow SignInFlow, result SignInResult) Result<String, values.Fault> {
+        const provider = flow.Provider()
+        const client = if flow.IsOAuthFlow() { flow.AsOAuthFlow().Client() } else { OAuthConfigLoad(provider) }
+        const found = self.knownAccount(flow, result.Identity(), "") else fault { return .Err(fault) }
+        const created = found.IsNull()
+        const record = if created { NewAccountRecord() } else { found.Clone() }
+        if created {
+            record.SetIdValue(self.store().NewId())
+            record.SetProvider(provider)
+            record.SetAuth("oauth2")
+            record.SetIdentity(result.Identity())
+            record.SetDisplayName(result.Identity())
+            record.SetCreated(nowSeconds())
+            record.SetCapabilities(FindProvider(provider).Capabilities().Copy())
+            record.SetEnabled(DefaultCapabilities(provider))
+            ApplyDefaults(record, client)
+        }
+        if provider == "sinty" { applyOrganization(record, client, created) }
+        if provider == "spotify" && result.Server() != "" { record.Endpoints().Set("spotify-product", result.Server()) }
+        const tokens = result.Tokens()
+        if !tokens.IsNull() && tokens.Scope() != "" { MergeGranted(record, tokens.Scope()) }
+        const refusedMail = if provider == "microsoft" { self.SettleMail(record, client, result.Secret()) } else { "" }
+        const id = record.IdValue()
+        const pending = record.Endpoint("pending-consent", "")
+        if pending != "" && Granted(record, pending) {
+            record.EnableCapability(pending, true)
+            discard record.Endpoints().Unset("pending-consent")
+            self.revise(id)
+        }
+        const stored = StoreSecret(record, "refresh-token", result.Secret()) else fault { return .Err(fault) }
+        discard stored
+        self.dropTokens(id)
+        if !tokens.IsNull() && provider == "google" { self.keepToken(id + "|default", tokens.AccessToken(), nowSeconds() + i64.From(lifeOf(tokens))) }
+        const kept = self.keepAccount(record, created) else fault { return .Err(fault) }
+        discard kept
+        if refusedMail != "" return .Err(kit.AccountsFault("PROTOCOL", refusedMail))
+        .Ok(id)
+    }
+
+    fn keepAccount(self, record AccountRecord, created bool) Result<bool, values.Fault> {
+        record.SetAttention("")
+        if created { self.store().Accounts().Add(record) }
+        const saved = self.persist() else fault { return .Err(fault) }
+        discard saved
+        if created { self.tell(.AccountAdded(record.IdValue())) } else { self.tell(.AccountChanged(record.IdValue())) }
+        .Ok(true)
+    }
+
+    /// Chooses between Graph and IMAP for the mail of a Microsoft account; gives a message when IMAP was refused.
+    fn SettleMail(self, record AccountRecord, client OAuthClient, refreshToken String) String {
+        const asked = record.Endpoint("pending-consent", "") == MicrosoftImapFallback()
+        const wantsImap = asked || record.Endpoint("mail-fallback", "") == "imap"
+        if asked { discard record.Endpoints().Unset("pending-consent") }
+        if !wantsImap {
+            if LegacyImapMail(record) && GraphMailGranted(record) { UseGraphMail(record) }
+            return ""
+        }
+        const fresh = NewTokenClient().Refresh(client, refreshToken, .Some(MicrosoftMailScopes())) else {
+            UseGraphMail(record)
+            return i18n.Fill1(kit.Tr("You are signed in, but %s does not allow IMAP and SMTP. Mail keeps using Microsoft Graph."), record.Identity())
+        }
+        if fresh.Scope() != "" { MergeGranted(record, fresh.Scope()) }
+        MergeGranted(record, "https://outlook.office.com/IMAP.AccessAsUser.All https://outlook.office.com/SMTP.Send")
+        UseImapMail(record)
+        ""
+    }
+
+    fn finishNextcloud(self, flow NextcloudFlow, result SignInResult) Result<String, values.Fault> {
+        const user = result.LoginName()
+        const probe = NewAccountRecord()
+        probe.SetProvider("nextcloud")
+        probe.SetServer(if result.Server() != "" { result.Server() } else { flow.Server() })
+        probe.SetIdentity(user)
+        probe.Endpoints().Set("dav-user", strings.Copy(user))
+        if flow.AcceptInvalid() { probe.Endpoints().Set("tls-accept-invalid", "true") }
+        const described = describeCloud(probe, user, result.Secret(), flow.AcceptInvalid()) else fault { return .Err(fault) }
+        discard described
+        const found = self.knownAccount(flow.base, user, probe.Server()) else fault { return .Err(fault) }
+        const created = found.IsNull()
+        const record = if created { probe.Clone() } else { found.Clone() }
+        if created {
+            record.SetIdValue(self.store().NewId())
+            record.SetCreated(nowSeconds())
+            record.SetEnabled(DefaultEnabled(record.Provider(), record.Capabilities()))
+        }
+        const stored = StoreSecret(record, "password", result.Secret()) else fault { return .Err(fault) }
+        discard stored
+        const kept = self.keepAccount(record, created) else fault { return .Err(fault) }
+        discard kept
+        .Ok(record.IdValue())
+    }
+
+    fn ReportProblem(self, id String, capability String, reason String) Result<bool, values.Fault> {
+        const record = self.required(id) else fault { return .Err(fault) }
+        self.dropTokens(id)
+        self.markAttention(record, if reason == "" { "reauth" } else { strings.Copy(reason) })
+        .Ok(true)
+    }
+
+    fn SetOauthClient(self, provider String, clientId String, clientSecret String) Result<bool, values.Fault> {
+        self.touch()
+        if provider != "google" && provider != "microsoft" && provider != "spotify" {
+            return .Err(kit.AccountsFault("INVALID", i18n.Fill1(kit.Tr("%s does not use an OAuth client"), provider)))
+        }
+        const saved = OAuthConfigStoreUser(provider, clientId, clientSecret) else fault { return .Err(kit.AccountsFault("UNAVAILABLE", fault.Message)) }
+        .Ok(saved)
+    }
+}
+
+/// Creates the service over a list of accounts, bringing old records up to date.
+fn NewService(store AccountStore) Service {
+    const made = Service {
+        cell = cells.NewCell<serviceData>(serviceData {
+            store = store.Clone()
+            flows = cells.TextMap<SignInFlow>(fn(value SignInFlow) SignInFlow { value.Clone() })
+            tokens = cells.TextTable()
+            expiry = cells.TextMap<i64>(fn(value i64) i64 { value })
+            refreshing = cells.TextSet()
+            revisions = cells.TextMap<u32>(fn(value u32) u32 { value })
+            mailProbed = cells.TextSet()
+            events = cells.NewSignal<ServiceEvent>()
+            touched = cells.NewSignal<bool>()
+        })
+    }
+    var changed = false
+    for record in store.Accounts().Items() {
+        if Upgrade(record) { changed = true }
+    }
+    if changed { made.saveQuietly() }
+    made
+}
+
+fn nowSeconds() i64 { values.RealMicros() / 1000000 }
+
+/// Returns for how long a token is used: a little less than its life.
+fn lifeOf(tokens TokenSet) i32 {
+    const life = if tokens.ExpiresIn() > 0 { tokens.ExpiresIn() } else { 3600 }
+    const margin = if life / 4 < 60 { life / 4 } else { 60 }
+    life - margin
+}
+
+fn notRegistered(provider String) values.Fault {
+    kit.AccountsFault("NOT_CONFIGURED", i18n.Fill1(kit.Tr("This system has no registration for %s sign-in"), provider))
+}
+
+fn addSetting(settings appcore.VariantBuilder, name String, value String) void {
+    settings.AddEntry(appcore.VariantString(name), appcore.VariantString(value))
+}
+
+/// Reads a setting as text, the fallback when it is missing or of another kind.
+fn settingOf(settings appcore.Variant, name String, fallback String) String {
+    if settings.IsNull() return strings.Copy(fallback)
+    const value = settings.LookupValue(name, "")
+    if value.IsNull() return strings.Copy(fallback)
+    match value.GetTypeString() {
+        "s": cells.Strip(value.GetString())
+        "b": if value.GetBoolean() { "true" } else { "false" }
+        "i": format.I32(value.GetInt32())
+        "u": format.U32(value.GetUint32())
+        _: strings.Copy(fallback)
+    }
+}
+
+fn applyOrganization(record AccountRecord, client OAuthClient, created bool) void {
+    record.SetServer(cells.Or(client.Endpoints().Get("issuer"), record.Server()))
+    for name in ["sinty-cloud", "files-api", "sinty-it"] { discard record.Endpoints().Unset(name) }
+    for name in client.Endpoints().Keys().Items() { record.Endpoints().Set(name, client.Endpoints().At(name)) }
+    const offered = cells.Texts()
+    if record.Endpoints().Has("sinty-cloud") { offered.Add("files") }
+    if record.Endpoints().Has("sinty-it") { offered.Add("devices") }
+    const enabled = cells.Texts()
+    for use in offered.Items() {
+        if created || record.Enabled().Contains(use) { enabled.Add(strings.Copy(use)) }
+    }
+    record.SetCapabilities(offered)
+    record.SetEnabled(enabled)
+}
+
+fn addOnce(list cells.List<String>, value String) void {
+    if value != "" && !list.Contains(value) { list.Add(strings.Copy(value)) }
+}
+
+fn wantedCapabilities(provider String, settings appcore.Variant, existing AccountRecord) cells.List<String> {
+    const wanted = cells.Texts()
+    if existing.IsNull() {
+        for use in DefaultCapabilities(provider).Items() { wanted.Add(strings.Copy(use)) }
+    } else {
+        for use in existing.Enabled().Items() { addOnce(wanted, use) }
+        for use in existing.Capabilities().Items() {
+            if !NeedsConsent(provider, use) { addOnce(wanted, use) }
+        }
+        addOnce(wanted, existing.Endpoint("pending-consent", ""))
+        if existing.Endpoint("mail-fallback", "") == "imap" { addOnce(wanted, MicrosoftImapFallback()) }
+    }
+    for use in cells.Split(settingOf(settings, "capabilities", ""), ",", 0).Items() { addOnce(wanted, cells.Strip(use)) }
+    wanted
+}
+
+fn deleteTree(path String) void {
+    const names = values.ListDirectory(path) else fault {
+        if values.FileExists(path) { values.Warn("cannot clean " + path + ": " + fault.Message) }
+        discard values.RemoveFile(path)
+        return
+    }
+    for name in names.Items() {
+        const child = values.JoinPath([strings.Copy(path), strings.Copy(name)])
+        const link = gio.FileReadLink(child) else { "" }
+        if link == "" && values.IsDirectory(child) { deleteTree(child) } else { discard values.RemoveFile(child) }
+    }
+    discard values.RemoveFile(path)
+}

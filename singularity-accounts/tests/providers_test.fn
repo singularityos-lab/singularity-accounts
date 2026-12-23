@@ -1,0 +1,195 @@
+package main
+
+import sinty.appcore
+import sinty.cells
+import sinty.values
+import std.text as strings
+
+fn accountOf(provider String, auth String, identity String) AccountRecord {
+    const record = NewAccountRecord()
+    record.SetProvider(provider)
+    record.SetAuth(auth)
+    record.SetIdentity(identity)
+    record
+}
+
+fn wordsOf(source String) cells.List<String> { cells.Split(source, " ", 0) }
+
+test "addresses and services of each provider" {
+    check(NormalizeServer("cloud.example.com/") == "https://cloud.example.com", "normalize adds https")
+    check(NormalizeServer("http://127.0.0.1:18080/index.php") == "http://127.0.0.1:18080", "normalize strips index.php")
+    const google = accountOf("google", "oauth2", "tester@gmail.test")
+    const client = NewOAuthClient()
+    client.Endpoints().Set("imap-host", "127.0.0.1")
+    ApplyDefaults(google, client)
+    check(google.Endpoint("caldav", "") == "https://apidata.googleusercontent.com/caldav/v2/tester@gmail.test/user", "google caldav template")
+    check(google.Endpoint("imap-host", "") == "127.0.0.1", "override wins")
+    check(google.Endpoint("mail-auth", "") == "xoauth2" && google.Endpoint("tasks-api", "") == "google", "google apis")
+    const cloud = accountOf("nextcloud", "password", "alice")
+    cloud.SetServer("https://cloud.example")
+    ApplyDefaults(cloud, NoOAuthClient())
+    check(cloud.Endpoint("webdav", "") == "https://cloud.example/remote.php/dav/files/alice/", "nextcloud webdav")
+    const microsoft = accountOf("microsoft", "oauth2", "tester@outlook.test")
+    ApplyDefaults(microsoft, NoOAuthClient())
+    check(microsoft.Endpoint("mail-api", "") == "graph", "new Microsoft accounts use Graph mail")
+    microsoft.Endpoints().Set("mail-api", "imap")
+    ApplyDefaults(microsoft, NoOAuthClient())
+    check(microsoft.Endpoint("mail-api", "") == "imap", "existing mail protocol is kept")
+    const old = accountOf("microsoft", "oauth2", "")
+    old.SetCapabilities(cells.TextsOf(["mail", "files"]))
+    discard Upgrade(old)
+    check(old.Endpoint("mail-api", "") == "", "account upgrade does not migrate existing mail caches")
+}
+
+test "a refresh asks only for what its service needs" {
+    check(ResourceFor("microsoft", "mail") == "mail" && ResourceFor("microsoft", "files") == "graph", "microsoft resources")
+    check(ResourceFor("microsoft", "mail-graph") == "graph-mail", "Graph mail has a separate token cache")
+    check(strings.Contains(ScopesFor("microsoft", "mail", ""), "IMAP.AccessAsUser.All"), "mail scopes")
+    const plain = ScopesFor("microsoft", "graph", "")
+    check(!strings.Contains(plain, "outlook.office.com"), "graph scopes do not mix resources")
+    check(!strings.Contains(plain, "/Mail."), "ordinary Graph refresh does not expand Mail consent")
+    const mail = ScopesFor("microsoft", "graph-mail", "")
+    const words = wordsOf(mail)
+    for wanted in ["Mail.ReadWrite", "Mail.Send", "MailboxSettings.ReadWrite"] { check(words.Contains("https://graph.microsoft.com/" + wanted), wanted) }
+    check(!words.Contains("https://outlook.office.com/SMTP.Send"), "Graph Mail refresh excludes SMTP resource")
+    check(!words.Contains("https://graph.microsoft.com/Files.ReadWrite"), "Graph Mail token does not request Files access")
+    check(!strings.Contains(mail, ".Shared") && !strings.Contains(plain, ".Shared"), "refresh skips shared scopes that were never granted")
+    const partly = "openid Mail.ReadWrite.Shared https://graph.microsoft.com/calendars.readwrite.shared"
+    const mailRefresh = ScopesFor("microsoft", "graph-mail", partly)
+    check(strings.Contains(mailRefresh, "https://graph.microsoft.com/Mail.ReadWrite.Shared") && !strings.Contains(mailRefresh, "Mail.Send.Shared"), "granted shared mailbox scope")
+    const graphRefresh = ScopesFor("microsoft", "graph", partly)
+    check(strings.Contains(graphRefresh, "Calendars.ReadWrite.Shared"), "granted shared calendar scope")
+    for absent in ["Contacts.ReadWrite.Shared", "Mail.", "Files.ReadWrite.All", "Sites.Read.All"] { check(!strings.Contains(graphRefresh, absent), absent) }
+    const storage = "Files.ReadWrite.All https://graph.microsoft.com/Sites.Read.All"
+    const storageRefresh = ScopesFor("microsoft", "graph", storage)
+    check(strings.Contains(storageRefresh, "Files.ReadWrite.All") && strings.Contains(storageRefresh, "Sites.Read.All"), "shared storage grants")
+    check(!strings.Contains(ScopesFor("microsoft", "graph-mail", storage), "Files."), "Graph Mail refresh excludes storage grants")
+    const consent = ConsentScopes("microsoft", cells.NullList<String>())
+    check(strings.Contains(consent, "Files.ReadWrite.All") && strings.Contains(consent, "Sites.Read.All"), "sign-in requests access to shared storage")
+}
+
+test "homes in a DAV answer" {
+    const found = "<d:multistatus xmlns:d=\"DAV:\" xmlns:cal=\"urn:ietf:params:xml:ns:caldav\"><d:response><d:href>/dav/</d:href><d:propstat><d:prop><d:current-user-principal><d:href>/dav/principals/alice/</d:href></d:current-user-principal><cal:calendar-home-set><d:href>/dav/calendars/alice/</d:href></cal:calendar-home-set></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response></d:multistatus>"
+    check(HasHome(found, "calendar-home-set"), "calendar home found")
+    check(!HasHome(found, "addressbook-home-set"), "no address book home")
+    check(PrincipalHref(found) == "/dav/principals/alice/", "principal")
+    const empty = "<multistatus xmlns=\"DAV:\"><response><href>/</href><propstat><prop><calendar-home-set xmlns=\"urn:ietf:params:xml:ns:caldav\"/></prop><status>HTTP/1.1 404 Not Found</status></propstat></response></multistatus>"
+    check(!HasHome(empty, "calendar-home-set"), "empty home is not a home")
+}
+
+test "older accounts gain photos" {
+    const google = accountOf("google", "oauth2", "tester@gmail.test")
+    google.SetCapabilities(cells.TextsOf(["mail", "calendar", "contacts", "tasks", "files"]))
+    google.SetEnabled(cells.TextsOf(["mail", "files"]))
+    check(Upgrade(google), "google upgraded")
+    check(google.HasCapability("photos") && google.Enabled().Contains("photos"), "google photos on")
+    check(google.Endpoint("photos-api", "") == "google" && google.Endpoint("google-photos-picker", "") != "", "google photos endpoints")
+    check(!Upgrade(google), "upgrade runs once")
+    const cloud = accountOf("nextcloud", "password", "alice")
+    cloud.SetServer("https://cloud.example")
+    cloud.Endpoints().Set("dav-user", "alice")
+    cloud.SetCapabilities(cells.TextsOf(["calendar", "files"]))
+    check(Upgrade(cloud), "nextcloud upgraded")
+    check(cloud.Endpoint("photos", "") == "https://cloud.example/remote.php/dav/photos/alice/", "nextcloud photos root")
+    const simple = accountOf("owncloud", "password", "")
+    simple.SetCapabilities(cells.TextsOf(["files"]))
+    check(!Upgrade(simple), "owncloud has no photos")
+    const mail = accountOf("google", "password", "")
+    mail.SetCapabilities(cells.TextsOf(["mail"]))
+    check(!Upgrade(mail), "google app password account has no photos")
+}
+
+test "media services" {
+    const usual = DefaultCapabilities("google")
+    check(!usual.Contains("videos") && usual.Contains("photos"), "videos needs its own consent")
+    check(!strings.Contains(ConsentScopes("google", usual), "youtube"), "default Google consent has no YouTube")
+    const wider = usual.Copy()
+    wider.Add("videos")
+    check(strings.Contains(ConsentScopes("google", wider), "youtube.readonly"), "YouTube scope when asked")
+    check(ConsentScopes("google", cells.NullList<String>()) == GoogleScopes(), "older consent unchanged")
+    check(strings.Contains(ConsentScopes("spotify", cells.NullList<String>()), "user-modify-playback-state"), "spotify scopes")
+    const google = accountOf("google", "oauth2", "")
+    google.SetCapabilities(cells.TextsOf(["mail", "photos"]))
+    check(Upgrade(google), "google gets videos")
+    check(google.HasCapability("videos") && !google.Enabled().Contains("videos"), "videos offered but off")
+    check(!Granted(google, "videos"), "no YouTube grant yet")
+    google.Endpoints().Set("granted-scopes", "openid " + GoogleVideosScope())
+    check(Granted(google, "videos") && Granted(google, "mail"), "granted after consent")
+    const cloud = accountOf("nextcloud", "password", "")
+    cloud.SetCapabilities(cells.TextsOf(["files", "photos"]))
+    check(Upgrade(cloud) && cloud.Enabled().Contains("music") && cloud.Endpoint("music-api", "") == "webdav", "nextcloud music")
+    check(!Upgrade(cloud), "music upgrade once")
+    check(cloud.HasCapability("videos") && !cloud.Enabled().Contains("videos") && cloud.Endpoint("videos-api", "") == "webdav", "nextcloud videos offered but off")
+    const started = DefaultEnabled("nextcloud", cells.TextsOf(["files", "music", "videos"]))
+    check(started.Contains("music") && !started.Contains("videos"), "new nextcloud accounts start with videos off")
+    check(FindProvider("spotify").Auth() == "oauth2" && FindProvider("jellyfin").Auth() == "password", "media providers listed")
+}
+
+fn mediaServer() appcore.HttpServer {
+    const server = appcore.NewHttpServer("mock")
+    server.AddHandler("/", fn(message appcore.ServerMessage, path String, query cells.Map<String, String>) void {
+        const authorization = cells.OrEmpty(message.GetRequestHeaders().GetOne("Authorization"))
+        match path {
+            "/Users/AuthenticateByName": {
+                const known = strings.Contains(message.GetRequestBody().Text(), "\"Pw\":\"good\"")
+                const named = strings.Contains(cells.OrEmpty(message.GetRequestHeaders().GetOne("X-Emby-Authorization")), "Client=\"Singularity\"")
+                if known && named { respondJson(message, 200, "{\"User\":{\"Id\":\"u-42\",\"Name\":\"Alice\"},\"AccessToken\":\"tok\",\"ServerId\":\"srv\"}") } else { respondJson(message, 401, "") }
+            }
+            "/rest/ping.view": {
+                const expected = md5("good" + cells.OrEmpty(query.Get("s")))
+                const known = cells.OrEmpty(query.Get("t")) == expected && cells.OrEmpty(query.Get("u")) == "alice"
+                respondJson(message, 200, if known {
+                    "{\"subsonic-response\":{\"status\":\"ok\",\"version\":\"1.16.1\",\"type\":\"navidrome\",\"openSubsonic\":true}}"
+                } else {
+                    "{\"subsonic-response\":{\"status\":\"failed\",\"error\":{\"code\":40,\"message\":\"Wrong username or password\"}}}"
+                })
+            }
+            "/1/validate-token": {
+                respondJson(message, 200, if authorization == "Token good" {
+                    "{\"code\":200,\"message\":\"Token valid.\",\"valid\":true,\"user_name\":\"alice\"}"
+                } else {
+                    "{\"code\":200,\"message\":\"Token invalid.\",\"valid\":false}"
+                })
+            }
+            "/v1/me": {
+                if authorization == "Bearer at" { respondJson(message, 200, "{\"id\":\"spotuser\",\"display_name\":\"Spot User\",\"product\":\"premium\"}") } else { respondJson(message, 401, "") }
+            }
+            _: { respondJson(message, 404, "") }
+        }
+    })
+    discard accepted<bool>(server.ListenLocal(0, false))
+    server
+}
+
+fn recordAt(provider String, server String) AccountRecord {
+    const record = accountOf(provider, "password", "")
+    record.SetServer(server)
+    record
+}
+
+test "media servers check who signs in" {
+    const server = mediaServer()
+    const base = addressOf(server)
+    const http = NewHttpProbe(false)
+    const jellyfin = recordAt("jellyfin", base)
+    discard accepted<bool>(CheckJellyfin(http, jellyfin, "alice", "good"))
+    check(jellyfin.Endpoint("jellyfin-user-id", "") == "u-42" && jellyfin.Identity() == "alice", "jellyfin user")
+    check(jellyfin.HasCapability("music") && jellyfin.HasCapability("videos"), "jellyfin capabilities")
+    check(strings.StartsWith(jellyfin.DisplayName(), "Alice"), "jellyfin display name")
+    check(refusedAs<bool>(CheckJellyfin(http, recordAt("jellyfin", base), "alice", "bad"), "AUTH_FAILED"), "jellyfin wrong password")
+    const subsonic = recordAt("subsonic", base)
+    discard accepted<bool>(CheckSubsonic(http, subsonic, "alice", "good"))
+    check(subsonic.Endpoint("subsonic-type", "") == "navidrome" && strings.Contains(subsonic.DisplayName(), "Navidrome"), "navidrome detected")
+    check(refusedAs<bool>(CheckSubsonic(http, recordAt("subsonic", base), "alice", "bad"), "AUTH_FAILED"), "subsonic wrong password")
+    const listens = recordAt("listenbrainz", base)
+    discard accepted<bool>(CheckListenbrainz(http, listens, "good"))
+    check(listens.Identity() == "alice" && listens.Endpoint("listenbrainz", "") == base, "listenbrainz user")
+    check(refusedAs<bool>(CheckListenbrainz(http, recordAt("listenbrainz", base), "bad"), "AUTH_FAILED"), "listenbrainz wrong token")
+    const client = NewOAuthClient()
+    client.SetProvider("spotify")
+    client.Endpoints().Set("spotify-api", base + "/v1/")
+    const result = NewSignInResult()
+    discard accepted<bool>(SpotifyIdentity(client, "at", result))
+    check(result.Identity() == "spotuser" && result.DisplayName() == "Spot User" && result.Server() == "premium", "spotify identity")
+    server.Disconnect()
+}

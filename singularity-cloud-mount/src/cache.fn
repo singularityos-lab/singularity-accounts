@@ -1,0 +1,540 @@
+package main
+
+import sinty.cells
+import sinty.jsondoc
+import sinty.platform
+import sinty.services
+import sinty.values
+import sit
+import sit.gio as gio
+import std.text as strings
+
+struct cacheRecordData {
+    key String
+    version String
+    size i64
+    used i64
+    complete bool
+    pinned bool
+    dirty bool
+    remoteParent String
+    remoteName String
+}
+
+struct CacheRecord implements cells.Handle<CacheRecord> {
+    cell cells.Cell<cacheRecordData>
+
+    fn Clone(self) CacheRecord { CacheRecord { cell = self.cell.Clone() } }
+
+    fn Same(self, other CacheRecord) bool { self.cell.Same(other.cell) }
+
+    fn IsNull(self) bool { self.cell.IsNull() }
+
+    fn Id(self) u64 { self.cell.Id() }
+
+    fn Key(self) String { cells.Read(self.cell, fn(data cacheRecordData) String { strings.Copy(data.key) }) }
+
+    fn SetKey(self, value String) void { self.cell.Edit(fn(&data cacheRecordData) void capture(value) { data.key = strings.Copy(value) }) }
+
+    fn Version(self) String { cells.Read(self.cell, fn(data cacheRecordData) String { strings.Copy(data.version) }) }
+
+    fn SetVersion(self, value String) void { self.cell.Edit(fn(&data cacheRecordData) void capture(value) { data.version = strings.Copy(value) }) }
+
+    fn Size(self) i64 { cells.Read(self.cell, fn(data cacheRecordData) i64 { data.size }) }
+
+    fn SetSize(self, value i64) void { self.cell.Edit(fn(&data cacheRecordData) void capture(value) { data.size = value }) }
+
+    fn Used(self) i64 { cells.Read(self.cell, fn(data cacheRecordData) i64 { data.used }) }
+
+    fn SetUsed(self, value i64) void { self.cell.Edit(fn(&data cacheRecordData) void capture(value) { data.used = value }) }
+
+    fn Complete(self) bool { cells.Read(self.cell, fn(data cacheRecordData) bool { data.complete }) }
+
+    fn SetComplete(self, value bool) void { self.cell.Edit(fn(&data cacheRecordData) void capture(value) { data.complete = value }) }
+
+    fn Pinned(self) bool { cells.Read(self.cell, fn(data cacheRecordData) bool { data.pinned }) }
+
+    fn SetPinned(self, value bool) void { self.cell.Edit(fn(&data cacheRecordData) void capture(value) { data.pinned = value }) }
+
+    fn Dirty(self) bool { cells.Read(self.cell, fn(data cacheRecordData) bool { data.dirty }) }
+
+    fn SetDirty(self, value bool) void { self.cell.Edit(fn(&data cacheRecordData) void capture(value) { data.dirty = value }) }
+
+    fn RemoteParent(self) String { cells.Read(self.cell, fn(data cacheRecordData) String { strings.Copy(data.remoteParent) }) }
+
+    fn SetRemoteParent(self, value String) void { self.cell.Edit(fn(&data cacheRecordData) void capture(value) { data.remoteParent = strings.Copy(value) }) }
+
+    fn RemoteName(self) String { cells.Read(self.cell, fn(data cacheRecordData) String { strings.Copy(data.remoteName) }) }
+
+    fn SetRemoteName(self, value String) void { self.cell.Edit(fn(&data cacheRecordData) void capture(value) { data.remoteName = strings.Copy(value) }) }
+}
+
+fn NoCacheRecord() CacheRecord { CacheRecord { cell = cells.NullCell<cacheRecordData>() } }
+
+fn cacheRecordFields() cacheRecordData {
+
+    cacheRecordData {
+        key = ""
+        version = ""
+        size = 0
+        used = 0
+        complete = false
+        pinned = false
+        dirty = false
+        remoteParent = ""
+        remoteName = ""
+    }
+}
+
+fn freshCacheRecord() CacheRecord {
+
+    CacheRecord { cell = cells.NewCell(cacheRecordFields()) }
+}
+
+fn NewCacheRecord() CacheRecord {
+    const made = freshCacheRecord()
+    made
+}
+
+struct contentCacheData {
+    records cells.Map<String, CacheRecord>
+    listings cells.Map<String, jsondoc.Node>
+    clock i64
+    saveSource u32
+    root String
+    limit u64
+}
+
+struct ContentCache implements cells.Handle<ContentCache> {
+    cell cells.Cell<contentCacheData>
+
+    fn Clone(self) ContentCache { ContentCache { cell = self.cell.Clone() } }
+
+    fn Same(self, other ContentCache) bool { self.cell.Same(other.cell) }
+
+    fn IsNull(self) bool { self.cell.IsNull() }
+
+    fn Id(self) u64 { self.cell.Id() }
+
+    fn Records(self) cells.Map<String, CacheRecord> { cells.Read(self.cell, fn(data contentCacheData) cells.Map<String, CacheRecord> { data.records.Clone() }) }
+
+    fn SetRecords(self, value cells.Map<String, CacheRecord>) void { self.cell.Edit(fn(&data contentCacheData) void capture(value) { data.records = value.Clone() }) }
+
+    fn Listings(self) cells.Map<String, jsondoc.Node> { cells.Read(self.cell, fn(data contentCacheData) cells.Map<String, jsondoc.Node> { data.listings.Clone() }) }
+
+    fn SetListings(self, value cells.Map<String, jsondoc.Node>) void { self.cell.Edit(fn(&data contentCacheData) void capture(value) { data.listings = value.Clone() }) }
+
+    fn Clock(self) i64 { cells.Read(self.cell, fn(data contentCacheData) i64 { data.clock }) }
+
+    fn SetClock(self, value i64) void { self.cell.Edit(fn(&data contentCacheData) void capture(value) { data.clock = value }) }
+
+    fn SaveSource(self) u32 { cells.Read(self.cell, fn(data contentCacheData) u32 { data.saveSource }) }
+
+    fn SetSaveSource(self, value u32) void { self.cell.Edit(fn(&data contentCacheData) void capture(value) { data.saveSource = value }) }
+
+    fn Root(self) String { cells.Read(self.cell, fn(data contentCacheData) String { strings.Copy(data.root) }) }
+
+    fn SetRoot(self, value String) void { self.cell.Edit(fn(&data contentCacheData) void capture(value) { data.root = strings.Copy(value) }) }
+
+    fn Limit(self) u64 { cells.Read(self.cell, fn(data contentCacheData) u64 { data.limit }) }
+
+    fn SetLimit(self, value u64) void { self.cell.Edit(fn(&data contentCacheData) void capture(value) { data.limit = value }) }
+
+    fn IndexPath(self) String {
+        return values.JoinPath([self.Root(), "index.json"])
+    }
+
+    fn ListingsPath(self) String {
+        return values.JoinPath([self.Root(), "listings.json"])
+    }
+
+    fn FilePath(self, key String) String {
+        const sum = platform.ComputeForText(platform.ChecksumType.Sha256, key)
+        return values.JoinPath([self.Root(), "data", cells.Substring(sum, 0, 2), strings.Copy(sum)])
+    }
+
+    fn PreparePath(self, key String) String {
+        const path = self.FilePath(key)
+        discard gio.MkdirWithParents(values.DirectoryName(path), 448)
+        return path
+    }
+
+    fn HasContent(self, key String) bool {
+        const r = values.ValueOr<CacheRecord>(self.Records().Get(key), NoCacheRecord())
+        return !r.IsNull() && r.Complete() && values.IsRegularFile(self.FilePath(key))
+    }
+
+    fn Lookup(self, key String) CacheRecord {
+        return values.ValueOr<CacheRecord>(self.Records().Get(key), NoCacheRecord())
+    }
+
+    fn Ensure(self, key String) CacheRecord {
+        var r = values.ValueOr<CacheRecord>(self.Records().Get(key), NoCacheRecord())
+        if r.IsNull() {
+            r = NewCacheRecord()
+            r.SetKey(strings.Copy(key))
+            self.Records().Set(strings.Copy(key), r.Clone())
+        }
+        return r
+    }
+
+    fn Tick(self) i64 {
+        self.SetClock(values.MaxLong(values.RealMicros(), self.Clock() + 1))
+        return self.Clock()
+    }
+
+    fn Touch(self, key String) void {
+        const r = values.ValueOr<CacheRecord>(self.Records().Get(key), NoCacheRecord())
+        if r.IsNull() return
+        r.SetUsed(self.Tick())
+        self.SaveSoon()
+    }
+
+    fn Commit(self, key String, version String, size i64) void {
+        const r = self.Ensure(key)
+        r.SetVersion(strings.Copy(version))
+        r.SetSize(size)
+        r.SetComplete(true)
+        r.SetUsed(self.Tick())
+        self.SaveSoon()
+    }
+
+    fn SetPinned(self, key String, pinned bool) void {
+        const r = self.Ensure(key)
+        r.SetPinned(pinned)
+        self.SaveSoon()
+    }
+
+    fn IsPinned(self, key String) bool {
+        const r = values.ValueOr<CacheRecord>(self.Records().Get(key), NoCacheRecord())
+        return !r.IsNull() && r.Pinned()
+    }
+
+    fn SetDirty(self, key String, dirty bool, remoteParent String, remoteName String) void {
+        const r = self.Ensure(key)
+        r.SetDirty(dirty)
+        if dirty {
+            r.SetComplete(true)
+            if remoteParent != "" {
+                r.SetRemoteParent(strings.Copy(remoteParent))
+            }
+            if remoteName != "" {
+                r.SetRemoteName(strings.Copy(remoteName))
+            }
+            r.SetUsed(self.Tick())
+        }
+        self.Save()
+    }
+
+    fn DirtyRecords(self) cells.List<CacheRecord> {
+        const result = cells.Handles<CacheRecord>()
+        for r in self.Records().Values().Items() {
+            if r.Dirty() {
+                result.Add(r.Clone())
+            }
+        }
+        return result
+    }
+
+    fn Rekey(self, oldKey String, newKey String) void {
+        if oldKey == newKey return
+        const r = values.ValueOr<CacheRecord>(self.Records().Get(oldKey), NoCacheRecord())
+        const oldPath = self.FilePath(oldKey)
+        if values.FileExists(oldPath) {
+            const newPath = self.PreparePath(newKey)
+            discard values.RenameFile(oldPath, newPath)
+        }
+        discard self.Records().Unset(oldKey)
+        if !r.IsNull() {
+            r.SetKey(strings.Copy(newKey))
+            self.Records().Set(strings.Copy(newKey), r.Clone())
+        }
+        const l = values.ValueOr<jsondoc.Node>(self.Listings().Get(oldKey), jsondoc.NoNode())
+        if !l.IsNull() {
+            discard self.Listings().Unset(oldKey)
+            self.Listings().Set(strings.Copy(newKey), l.Clone())
+        }
+        self.SaveSoon()
+    }
+
+    fn RekeyPrefix(self, oldPrefix String, newPrefix String) void {
+        const keys = cells.Texts()
+        for k in self.Records().Keys().Items() {
+            if strings.StartsWith(k, oldPrefix) {
+                keys.Add(strings.Copy(k))
+            }
+        }
+        for k2 in self.Listings().Keys().Items() {
+            if strings.StartsWith(k2, oldPrefix) && !keys.Contains(k2) {
+                keys.Add(strings.Copy(k2))
+            }
+        }
+        for k3 in keys.Items() {
+            self.Rekey(k3, newPrefix + cells.Substring(k3, cells.Length(oldPrefix), -1))
+        }
+    }
+
+    fn Remove(self, key String) void {
+        discard values.RemoveFile(self.FilePath(key))
+        discard self.Records().Unset(key)
+        discard self.Listings().Unset(key)
+        self.SaveSoon()
+    }
+
+    fn TotalSize(self) u64 {
+        var total u64 = 0
+        for r in self.Records().Values().Items() {
+            if r.Complete() && r.Size() > 0 {
+                total = values.AddU64(total, values.UlongOfI64(r.Size()))
+            }
+        }
+        return total
+    }
+
+    fn Evict(self, inUse fn(String) bool) cells.List<String> {
+        const evicted = cells.Texts()
+        var total = self.TotalSize()
+        if total <= self.Limit() return evicted
+        const candidates = cells.Handles<CacheRecord>()
+        for r in self.Records().Values().Items() {
+            if !r.Complete() || r.Pinned() || r.Dirty() continue
+            if inUse(r.Key()) continue
+            candidates.Add(r.Clone())
+        }
+        candidates.Sort(fn(a CacheRecord, b CacheRecord) i32 {
+            -1 if a.Used() < b.Used() else (1 if a.Used() > b.Used() else 0)
+        })
+        for r2 in candidates.Items() {
+            if total <= self.Limit() break
+            total = values.SubU64(total, values.UlongOfI64(values.MaxLong(r2.Size(), 0)))
+            discard values.RemoveFile(self.FilePath(r2.Key()))
+            discard self.Records().Unset(r2.Key())
+            evicted.Add(r2.Key())
+        }
+        if evicted.Size() > 0 {
+            self.SaveSoon()
+        }
+        return evicted
+    }
+
+    fn StoreListing(self, dirKey String, entries cells.List<services.CloudEntry>) void {
+        const array = jsondoc.NewArray()
+        for e in entries.Items() {
+            array.AddObjectElement(ContentCacheEntryToJson(e))
+        }
+        const node = jsondoc.NewNode(jsondoc.NodeType.Array)
+        node.SetArray(array)
+        self.Listings().Set(strings.Copy(dirKey), node.Clone())
+        self.SaveSoon()
+    }
+
+    fn LoadListing(self, dirKey String) Option<cells.List<services.CloudEntry>> {
+        const node = values.ValueOr<jsondoc.Node>(self.Listings().Get(dirKey), jsondoc.NoNode())
+        if node.IsNull() || node.GetNodeType() != jsondoc.NodeType.Array return .None
+        const result = entryList()
+        for el in node.GetArray().GetElements().Items() {
+            if el.GetNodeType() == jsondoc.NodeType.Object {
+                result.Add(ContentCacheEntryFromJson(el.GetObject()))
+            }
+        }
+        return .Some(result)
+    }
+
+    fn Load(self) void {
+        var failure Option<values.Fault> = .None
+        while true {
+            const parser = jsondoc.NewParser()
+            const got = parser.LoadFromFile(self.IndexPath()) else fault {
+                failure = .Some(fault)
+                break
+            }
+            const rootNode = parser.GetRoot()
+            if !rootNode.IsNull() && rootNode.GetNodeType() == jsondoc.NodeType.Object {
+                const o = rootNode.GetObject()
+                if o.HasMember("records") {
+                    for el in o.GetArrayMember("records").GetElements().Items() {
+                        const r = recordFromJson(el)
+                        if r.Key() == "" continue
+                        self.Records().Set(r.Key(), r.Clone())
+                        self.SetClock(values.MaxLong(self.Clock(), r.Used()))
+                    }
+                }
+            }
+            break
+        }
+        var failure2 Option<values.Fault> = .None
+        while true {
+            const parser = jsondoc.NewParser()
+            const got = parser.LoadFromFile(self.ListingsPath()) else fault {
+                failure2 = .Some(fault)
+                break
+            }
+            const rootNode = parser.GetRoot()
+            if !rootNode.IsNull() && rootNode.GetNodeType() == jsondoc.NodeType.Object {
+                const o = rootNode.GetObject()
+                for member in o.GetMembers().Items() {
+                    self.Listings().Set(strings.Copy(member), o.GetMember(member).Clone())
+                }
+            }
+            break
+        }
+    }
+
+    fn SaveSoon(self) void {
+        if self.SaveSource() != 0 return
+        const owner = self.Clone()
+        self.SetSaveSource(sit.AddTimeout(0, 500, fn() bool capture($owner) {
+            owner.SetSaveSource(0)
+            owner.Save()
+            return false
+        }))
+    }
+
+    fn Save(self) void {
+        if self.SaveSource() != 0 {
+            discard sit.RemoveSource(self.SaveSource())
+            self.SetSaveSource(0)
+        }
+        const array = jsondoc.NewArray()
+        for r in self.Records().Values().Items() {
+            array.AddObjectElement(recordToJson(r))
+        }
+        const o = jsondoc.NewObject()
+        o.SetIntMember("version", 1)
+        o.SetArrayMember("records", array)
+        const node = jsondoc.NewNode(jsondoc.NodeType.Object)
+        node.SetObject(o)
+        const gen = jsondoc.NewGenerator()
+        gen.SetRoot(node)
+        const lo = jsondoc.NewObject()
+        const table = self.Listings()
+        for key in table.Keys().Items() {
+            const entry = table.At(key)
+            lo.SetMember(key, entry.Clone())
+        }
+        const lnode = jsondoc.NewNode(jsondoc.NodeType.Object)
+        lnode.SetObject(lo)
+        const lgen = jsondoc.NewGenerator()
+        lgen.SetRoot(lnode)
+        var failure Option<values.Fault> = .None
+        while true {
+            const done = ContentCacheWriteAtomic(self.IndexPath(), gen.ToData()) else fault {
+                failure = .Some(fault)
+                break
+            }
+            discard done
+            const done2 = ContentCacheWriteAtomic(self.ListingsPath(), lgen.ToData()) else fault {
+                failure = .Some(fault)
+                break
+            }
+            discard done2
+            break
+        }
+        match failure {
+            Some(e): {
+                values.Warn("cloud cache: cannot save the index: " + e.Message)
+            }
+            None: {}
+        }
+    }
+}
+
+fn NoContentCache() ContentCache { ContentCache { cell = cells.NullCell<contentCacheData>() } }
+
+fn contentCacheFields() contentCacheData {
+
+    contentCacheData {
+        records = cells.TextMap<CacheRecord>(fn(value CacheRecord) CacheRecord { value.Clone() })
+        listings = cells.TextMap<jsondoc.Node>(fn(value jsondoc.Node) jsondoc.Node { value.Clone() })
+        clock = 0
+        saveSource = 0
+        root = ""
+        limit = 0
+    }
+}
+
+fn freshContentCache() ContentCache {
+
+    ContentCache { cell = cells.NewCell(contentCacheFields()) }
+}
+
+fn NewContentCache(root String, limit u64) ContentCache {
+    const made = freshContentCache()
+    made.SetRoot(strings.Copy(root))
+    made.SetLimit(limit)
+    discard gio.MkdirWithParents(values.JoinPath([strings.Copy(root), "data"]), 448)
+    made.Load()
+    made
+}
+fn recordToJson(record CacheRecord) jsondoc.Object {
+    const o = jsondoc.NewObject()
+    o.SetStringMember("key", record.Key())
+    o.SetStringMember("version", record.Version())
+    o.SetIntMember("size", record.Size())
+    o.SetIntMember("used", record.Used())
+    o.SetBooleanMember("complete", record.Complete())
+    o.SetBooleanMember("pinned", record.Pinned())
+    o.SetBooleanMember("dirty", record.Dirty())
+    o.SetStringMember("remote-parent", record.RemoteParent())
+    o.SetStringMember("remote-name", record.RemoteName())
+    o
+}
+
+fn textMember(o jsondoc.Object, member String) String { o.GetStringMember(member) if o.HasMember(member) else "" }
+
+fn numberMember(o jsondoc.Object, member String) i64 { o.GetIntMember(member) if o.HasMember(member) else 0 }
+
+fn flagMember(o jsondoc.Object, member String) bool { o.HasMember(member) && o.GetBooleanMember(member) }
+
+fn recordFromJson(node jsondoc.Node) CacheRecord {
+    const record = NewCacheRecord()
+    if node.GetNodeType() != jsondoc.NodeType.Object return record
+    const o = node.GetObject()
+    record.SetKey(textMember(o, "key"))
+    record.SetVersion(textMember(o, "version"))
+    record.SetSize(numberMember(o, "size"))
+    record.SetUsed(numberMember(o, "used"))
+    record.SetComplete(flagMember(o, "complete"))
+    record.SetPinned(flagMember(o, "pinned"))
+    record.SetDirty(flagMember(o, "dirty"))
+    record.SetRemoteParent(textMember(o, "remote-parent"))
+    record.SetRemoteName(textMember(o, "remote-name"))
+    record
+}
+
+fn ContentCacheEntryToJson(entry services.CloudEntry) jsondoc.Object {
+    const o = jsondoc.NewObject()
+    o.SetStringMember("id", entry.Id)
+    o.SetStringMember("parent", entry.ParentId)
+    o.SetStringMember("name", entry.Name)
+    o.SetBooleanMember("folder", entry.IsFolder)
+    o.SetIntMember("size", entry.Size)
+    if entry.Modified != 0 { o.SetIntMember("modified", entry.Modified) }
+    o.SetStringMember("type", entry.ContentType)
+    o.SetStringMember("etag", entry.Etag)
+    o.SetStringMember("export", entry.ExportType)
+    o
+}
+
+fn ContentCacheEntryFromJson(o jsondoc.Object) services.CloudEntry {
+    services.CloudEntry {
+        Id = textMember(o, "id")
+        ParentId = textMember(o, "parent")
+        Name = textMember(o, "name")
+        IsFolder = flagMember(o, "folder")
+        Size = o.GetIntMember("size") if o.HasMember("size") else -1
+        Modified = numberMember(o, "modified")
+        ContentType = textMember(o, "type")
+        Etag = textMember(o, "etag")
+        ExportType = textMember(o, "export")
+    }
+}
+
+fn ContentCacheWriteAtomic(path String, data String) Result<bool, values.Fault> {
+    const tmp = path + ".tmp"
+    const got = values.WriteFile(tmp, values.OctetsOfText(data)) else fault { return .Err(fault) }
+    if values.RenameFile(tmp, path) != 0 {
+        return .Err(values.NewFault("GLib.IOError.FAILED", "rename " + path))
+    }
+    .Ok(true)
+}

@@ -1,0 +1,581 @@
+package main
+
+import sinty
+import sinty.appcore
+import sinty.cells
+import sinty.fibers
+import sinty.services
+import sinty.values
+import sit.gio as gio
+import std.format
+import std.text as strings
+
+fn mountName() String { "dev.sinty.CloudMount" }
+
+fn mountPath() String { "/dev/sinty/CloudMount" }
+
+fn logDomain() String { "singularity-cloud-mount" }
+
+fn mountFault(kind String, message String) values.Fault { values.NewFault("dev.sinty.CloudMount.Error." + kind, message) }
+
+fn mountXml() String {
+    "<node><interface name=\"dev.sinty.CloudMount\">" +
+        "<method name=\"ListMounts\"><arg type=\"aa{sv}\" name=\"result\" direction=\"out\"/></method>" +
+        "<method name=\"Mount\"><arg type=\"s\" name=\"account_id\" direction=\"in\"/></method>" +
+        "<method name=\"Unmount\"><arg type=\"s\" name=\"account_id\" direction=\"in\"/></method>" +
+        "<method name=\"SetKeepOffline\"><arg type=\"as\" name=\"paths\" direction=\"in\"/><arg type=\"b\" name=\"keep\" direction=\"in\"/></method>" +
+        "<method name=\"GetLink\"><arg type=\"s\" name=\"path\" direction=\"in\"/><arg type=\"s\" name=\"result\" direction=\"out\"/></method>" +
+        "<signal name=\"MountsChanged\"/>" +
+        "</interface></node>"
+}
+
+struct mountedDriveData {
+    account sinty.Account
+    fs DriveFs
+    link String
+}
+
+/// The mounted files of one account and the folder that leads to them.
+struct MountedDrive implements cells.Handle<MountedDrive> {
+    cell cells.Cell<mountedDriveData>
+
+    fn Clone(self) MountedDrive { MountedDrive { cell = self.cell.Clone() } }
+
+    fn Same(self, other MountedDrive) bool { self.cell.Same(other.cell) }
+
+    fn IsNull(self) bool { self.cell.IsNull() }
+
+    fn Id(self) u64 { self.cell.Id() }
+
+    fn Account(self) sinty.Account { cells.Read(self.cell, fn(data mountedDriveData) sinty.Account { data.account.Clone() }) }
+
+    fn SetAccount(self, account sinty.Account) void { self.cell.Edit(fn(&data mountedDriveData) void capture(account) { data.account = account.Clone() }) }
+
+    fn Fs(self) DriveFs { cells.Read(self.cell, fn(data mountedDriveData) DriveFs { data.fs.Clone() }) }
+
+    fn Link(self) String { cells.Read(self.cell, fn(data mountedDriveData) String { strings.Copy(data.link) }) }
+
+    fn SetLink(self, link String) void { self.cell.Edit(fn(&data mountedDriveData) void capture(link) { data.link = strings.Copy(link) }) }
+}
+
+fn noMountedDrive() MountedDrive { MountedDrive { cell = cells.NullCell<mountedDriveData>() } }
+
+fn newMountedDrive(account sinty.Account, fs DriveFs) MountedDrive {
+    MountedDrive { cell = cells.NewCell<mountedDriveData>(mountedDriveData { account = account.Clone() fs = fs.Clone() link = "" }) }
+}
+
+/// Where a path of the person is inside a drive.
+struct placedPath {
+    drive MountedDrive
+    relative String
+}
+
+struct controllerData {
+    runtimeBase String
+    linkBase String
+    cacheBase String
+    config MountConfig
+    mounts cells.Map<String, MountedDrive>
+    mounting cells.Map<String, Gate>
+    ejected cells.Set<String>
+    stopping bool
+    changed Option<sinty.Action>
+}
+
+/// Mounts the files of every account that has them switched on.
+struct Controller implements cells.Handle<Controller> {
+    cell cells.Cell<controllerData>
+
+    fn Clone(self) Controller { Controller { cell = self.cell.Clone() } }
+
+    fn Same(self, other Controller) bool { self.cell.Same(other.cell) }
+
+    fn IsNull(self) bool { self.cell.IsNull() }
+
+    fn Id(self) u64 { self.cell.Id() }
+
+    fn RuntimeBase(self) String { cells.Read(self.cell, fn(data controllerData) String { strings.Copy(data.runtimeBase) }) }
+
+    fn LinkBase(self) String { cells.Read(self.cell, fn(data controllerData) String { strings.Copy(data.linkBase) }) }
+
+    fn CacheBase(self) String { cells.Read(self.cell, fn(data controllerData) String { strings.Copy(data.cacheBase) }) }
+
+    fn mounts(self) cells.Map<String, MountedDrive> { cells.Read(self.cell, fn(data controllerData) cells.Map<String, MountedDrive> { data.mounts.Clone() }) }
+
+    fn mounting(self) cells.Map<String, Gate> { cells.Read(self.cell, fn(data controllerData) cells.Map<String, Gate> { data.mounting.Clone() }) }
+
+    fn ejected(self) cells.Set<String> { cells.Read(self.cell, fn(data controllerData) cells.Set<String> { data.ejected.Clone() }) }
+
+    fn stopping(self) bool { cells.Read(self.cell, fn(data controllerData) bool { data.stopping }) }
+
+    fn mountOf(self, id String) MountedDrive { values.ValueOr<MountedDrive>(self.mounts().Get(id), noMountedDrive()) }
+
+    /// Calls a function whenever the list of mounts changes.
+    fn OnChanged(self, $handler fn() void) void {
+        const step = sinty.NewAction($handler)
+        self.cell.Edit(fn(&data controllerData) void capture(step) { data.changed = .Some(step.Clone()) })
+    }
+
+    fn changed(self) void {
+        const step = cells.Read(self.cell, fn(data controllerData) Option<sinty.Action> { copyAction(data.changed) }) else { return }
+        step.Call()
+    }
+
+    /// Clears what an earlier run left behind, then follows the accounts.
+    fn Start(self) void {
+        self.CleanupStale()
+        const manager = sinty.AccountsManagerDefault()
+        const owner = self.Clone()
+        manager.Load(fn() void capture($owner) { owner.follow() })
+    }
+
+    fn follow(self) void {
+        const manager = sinty.AccountsManagerDefault()
+        const added = self.Clone()
+        discard manager.OnAccountAdded(fn(account sinty.Account) void capture($added) {
+            discard account
+            added.Sync()
+        })
+        const changed = self.Clone()
+        discard manager.OnAccountChanged(fn(account sinty.Account) void capture($changed) {
+            const mounted = changed.mountOf(account.Id())
+            if !mounted.IsNull() {
+                mounted.SetAccount(account)
+                mounted.Fs().AccountUpdated(account)
+                changed.updateLink(mounted)
+            }
+            changed.Sync()
+        })
+        const asked = self.Clone()
+        discard manager.OnNeedsAttention(fn(account sinty.Account, reason String) void capture($asked) {
+            discard reason
+            const mounted = asked.mountOf(account.Id())
+            if !mounted.IsNull() { mounted.Fs().AccountUpdated(account) }
+            asked.changed()
+        })
+        const removed = self.Clone()
+        discard manager.OnAccountRemoved(fn(account sinty.Account) void capture($removed) {
+            discard removed.ejected().Remove(account.Id())
+            removed.unmountAccount(account.Id(), true)
+        })
+        const reloaded = self.Clone()
+        discard manager.OnReloaded(fn() void capture($reloaded) { reloaded.Sync() })
+        self.Sync()
+    }
+
+    /// Mounts and unmounts until the drives match the accounts.
+    fn Sync(self) void {
+        if self.stopping() return
+        const seen = cells.TextSet()
+        for account in sinty.AccountsManagerDefault().GetAccounts() {
+            const id = account.Id()
+            discard seen.Add(strings.Copy(id))
+            const wanted = keepsFiles(account) && !self.ejected().Has(id)
+            const mounted = self.mounts().Has(id)
+            if wanted && !mounted { self.mountSoon(account) }
+            if !wanted && mounted { self.unmountAccount(id, false) }
+        }
+        for id in self.mounts().Keys().Items() {
+            if !seen.Has(id) { self.unmountAccount(id, true) }
+        }
+    }
+
+    /// Removes the mounts and links of a run that did not end well.
+    fn CleanupStale(self) void {
+        const base = self.RuntimeBase() + "/"
+        for mount in readMounts().Items() {
+            if !strings.StartsWith(mount.point, base) || !strings.StartsWith(mount.kind, "fuse") continue
+            if UnmountPoint(mount.point) {
+                gio.Message(logDomain(), "removed a stale mount at " + mount.point)
+            } else {
+                values.Warn("could not remove the stale mount at " + mount.point)
+            }
+        }
+        match values.ListDirectory(self.LinkBase()) {
+            Ok(names): {
+                for name in names.Items() {
+                    const path = values.JoinPath([self.LinkBase(), strings.Copy(name)])
+                    if strings.StartsWith(linkTarget(path), base) { discard values.RemoveFile(path) }
+                }
+            }
+            Err(_): {}
+        }
+        BookmarksPrune(self.LinkBase())
+    }
+
+    fn isTaken(self, path String, ownLink String) bool {
+        for mounted in self.mounts().Values().Items() {
+            if mounted.Link() == path && mounted.Link() != ownLink return true
+        }
+        path != ownLink && (linkTarget(path) != "" || values.FileExists(path))
+    }
+
+    fn linkNameFor(self, account sinty.Account, ownLink String) String {
+        const plain = NamesSanitize(account.DisplayName())
+        var name = strings.Copy(plain)
+        var n i32 = 2
+        while true {
+            const path = values.JoinPath([self.LinkBase(), strings.Copy(name)])
+            if !self.isTaken(path, ownLink) return path
+            name = plain + " (" + (account.ProviderName() if n == 2 else format.I32(n)) + ")"
+            n += 1
+            if n > 50 break
+        }
+        values.JoinPath([self.LinkBase(), account.Id()])
+    }
+
+    fn mountSoon(self, account sinty.Account) void {
+        const owner = self.Clone()
+        const wanted = account.Clone()
+        fibers.Start(fn() void capture($owner, $wanted) { owner.mountAccount(wanted) })
+    }
+
+    fn mountAccount(self, account sinty.Account) void {
+        const id = account.Id()
+        match self.mounting().Get(id) {
+            Some(running): {
+                running.Wait()
+                return
+            }
+            None: {}
+        }
+        const gate = NewGate()
+        self.mounting().Set(strings.Copy(id), gate.Clone())
+        const asked = strings.Copy(id)
+        const found = fibers.InWorker<Option<services.CloudDrive>>(fn() Option<services.CloudDrive> capture($asked) { services.CloudDriveForAccount(asked) })
+        match found {
+            Some(drive): {
+                if !self.stopping() && !self.ejected().Has(id) && !self.mounts().Has(id) { self.mountDrive(account, drive) }
+            }
+            None: {}
+        }
+        discard self.mounting().Unset(id)
+        gate.Open()
+    }
+
+    fn mountDrive(self, account sinty.Account, drive services.CloudDrive) void {
+        const id = account.Id()
+        const point = values.JoinPath([self.RuntimeBase(), strings.Copy(id)])
+        discard gio.MkdirWithParents(point, 448)
+        if isMounted(point) { discard UnmountPoint(point) }
+        const config = cells.Read(self.cell, fn(data controllerData) MountConfig { data.config.Clone() })
+        const fs = NewDriveFs(account, drive, point, values.JoinPath([self.CacheBase(), strings.Copy(id)]), config)
+        const started = fs.Start() else problem {
+            values.Warn("cannot mount " + id + ": " + problem)
+            return
+        }
+        discard started
+        const mounted = newMountedDrive(account, fs)
+        self.mounts().Set(strings.Copy(id), mounted.Clone())
+        const shown = self.Clone()
+        fs.OnChanged(fn() void capture($shown) { shown.changed() })
+        const owner = self.Clone()
+        const closed = strings.Copy(id)
+        fs.OnClosed(fn() void capture($owner, $closed) { owner.unmountedOutside(closed) })
+        self.updateLink(mounted)
+        gio.Message(logDomain(), "mounted " + id + " at " + point)
+        self.changed()
+    }
+
+    fn unmountedOutside(self, id String) void {
+        if self.stopping() || !self.mounts().Has(id) return
+        gio.Message(logDomain(), id + " was unmounted from outside")
+        discard self.ejected().Add(strings.Copy(id))
+        self.unmountAccount(id, false)
+    }
+
+    fn updateLink(self, mounted MountedDrive) void {
+        const wanted = self.linkNameFor(mounted.Account(), mounted.Link())
+        if wanted == mounted.Link() return
+        discard gio.MkdirWithParents(self.LinkBase(), 493)
+        dropLink(mounted.Link())
+        if !MakeSymlink(mounted.Fs().Mountpoint(), wanted) {
+            values.Warn("cannot create " + wanted)
+            mounted.SetLink("")
+            return
+        }
+        mounted.SetLink(wanted)
+        BookmarksAdd(wanted, gio.PathBasename(wanted))
+        self.changed()
+    }
+
+    fn unmountAccount(self, id String, forget bool) void {
+        const mounted = self.mountOf(id)
+        if !mounted.IsNull() {
+            discard self.mounts().Unset(id)
+            mounted.Fs().Stop()
+            dropLink(mounted.Link())
+            discard gio.Rmdir(mounted.Fs().Mountpoint())
+            gio.Message(logDomain(), "unmounted " + id)
+        }
+        if forget { removeTree(values.JoinPath([self.CacheBase(), strings.Copy(id)])) }
+        if self.mounts().Size() == 0 { discard gio.Rmdir(self.LinkBase()) }
+        self.changed()
+    }
+
+    fn StopAll(self) void {
+        self.cell.Edit(fn(&data controllerData) void { data.stopping = true })
+        for id in self.mounts().Keys().Items() { self.unmountAccount(id, false) }
+    }
+
+    fn Mount(self, id String) Result<bool, values.Fault> {
+        const account = sinty.AccountsManagerDefault().GetAccount(id) else { return .Err(mountFault("NotFound", "No account " + id)) }
+        if !keepsFiles(account) return .Err(mountFault("NotSupported", "The account has no files switched on"))
+        discard self.ejected().Remove(id)
+        if !self.mounts().Has(id) { self.mountAccount(account) }
+        if !self.mounts().Has(id) return .Err(mountFault("Failed", "Could not mount " + account.DisplayName()))
+        .Ok(true)
+    }
+
+    fn Unmount(self, id String) Result<bool, values.Fault> {
+        if !self.mounts().Has(id) return .Err(mountFault("NotFound", id + " is not mounted"))
+        discard self.ejected().Add(strings.Copy(id))
+        self.unmountAccount(id, false)
+        .Ok(true)
+    }
+
+    fn placeOf(self, path String) Result<placedPath, values.Fault> {
+        for mounted in self.mounts().Values().Items() {
+            for root in cells.TextsOf([mounted.Link(), mounted.Fs().Mountpoint()]).Items() {
+                if root == "" continue
+                if path == root return .Ok(placedPath { drive = mounted.Clone() relative = "" })
+                if strings.StartsWith(path, root + "/") {
+                    return .Ok(placedPath { drive = mounted.Clone() relative = cells.Substring(path, cells.Length(root), -1) })
+                }
+            }
+        }
+        .Err(mountFault("NotFound", path + " is not in an online account"))
+    }
+
+    fn nodeOf(self, place placedPath, path String) Result<Node, values.Fault> {
+        const node = place.drive.Fs().ResolvePath(place.relative) else problem { return .Err(mountFault("Failed", problem.Message)) }
+        if node.IsNull() return .Err(mountFault("NotFound", path + " was not found"))
+        .Ok(node)
+    }
+
+    fn SetKeepOffline(self, paths cells.List<String>, keep bool) Result<bool, values.Fault> {
+        for path in paths.Items() {
+            const place = self.placeOf(path) else fault { return .Err(fault) }
+            const node = self.nodeOf(place, path) else fault { return .Err(fault) }
+            place.drive.Fs().KeepOfflineSoon(node, keep)
+        }
+        .Ok(true)
+    }
+
+    fn GetLink(self, path String) Result<String, values.Fault> {
+        const place = self.placeOf(path) else fault { return .Err(fault) }
+        const account = place.drive.Account()
+        const sharing = services.LinkSharingForAccount(account.Id()) else {
+            return .Err(mountFault("NotSupported", "Sharing links are not available for " + account.ProviderName()))
+        }
+        const node = self.nodeOf(place, path) else fault { return .Err(fault) }
+        const entry = node.Entry() else { return .Err(mountFault("Failed", path + " is not uploaded yet")) }
+        const made = fibers.Await<Result<String, String>>(fn(answer fibers.Answer<Result<String, String>>) void capture(sharing, entry) {
+            const told = answer.Clone()
+            sharing.CreateLink(entry, .View, .None, fn(result Result<services.SharedLink, services.CloudError>) void capture($told) {
+                match result {
+                    Ok(link): told.Give(.Ok(strings.Copy(link.Url)))
+                    Err(problem): told.Give(.Err(strings.Copy(problem.Message)))
+                }
+            })
+        })
+        match made {
+            Ok(url): .Ok(url)
+            Err(message): .Err(mountFault("Failed", message))
+        }
+    }
+
+    /// Lists the mounts in the order of the accounts.
+    fn Describe(self) appcore.Variant {
+        const all = appcore.NewVariantBuilder("aa{sv}")
+        for account in sinty.AccountsManagerDefault().GetAccounts() {
+            const mounted = self.mountOf(account.Id())
+            if !mounted.IsNull() { all.AddValue(describeMount(account, mounted)) }
+        }
+        all.End()
+    }
+}
+
+fn describeMount(account sinty.Account, mounted MountedDrive) appcore.Variant {
+    const fs = mounted.Fs()
+    const facts = appcore.NewVariantBuilder("a{sv}")
+    const add = fn(key String, value appcore.Variant) void capture(facts) { facts.AddEntry(appcore.VariantString(key), value) }
+    add("account-id", appcore.VariantString(account.Id()))
+    add("name", appcore.VariantString(account.DisplayName()))
+    add("path", appcore.VariantString(mounted.Link() if mounted.Link() != "" else fs.Mountpoint()))
+    add("mountpoint", appcore.VariantString(fs.Mountpoint()))
+    add("provider", appcore.VariantString(account.Provider()))
+    add("provider-name", appcore.VariantString(account.ProviderName()))
+    add("icon", appcore.VariantString(account.IconName()))
+    add("status", appcore.VariantString(fs.Status()))
+    add("pending", appcore.VariantUint32(values.UintOfI64(i64.From(fs.PendingUploads()))))
+    add("transferred", appcore.VariantInt64(fs.Transferred()))
+    add("transfer-size", appcore.VariantInt64(fs.TransferSize()))
+    add("used", appcore.VariantInt64(fs.QuotaUsed()))
+    add("total", appcore.VariantInt64(fs.QuotaTotal()))
+    add("can-share", appcore.VariantBoolean(services.LinkSharingForAccount(account.Id()).IsSome()))
+    facts.End()
+}
+
+fn dropLink(link String) void {
+    if link == "" return
+    BookmarksRemove(link)
+    discard values.RemoveFile(link)
+}
+
+/// Tells whether an account has its files switched on and a service that can be mounted.
+fn keepsFiles(account sinty.Account) bool {
+    if !account.HasCapability(.Files) return false
+    const api = filesApi(account)
+    if api == "google-drive" || api == "onedrive" return true
+    if api != "webdav" && api != "sinty-cloud" return false
+    account.GetEndpoint(api).IsSome()
+}
+
+/// The target of a symbolic link, or an empty text when the path is not one.
+fn linkTarget(path String) String {
+    const target = gio.FileReadLink(path) else problem {
+        discard problem
+        return ""
+    }
+    target
+}
+
+/// One line of the table of mounts.
+struct mountLine {
+    point String
+    kind String
+
+    fn Clone(self) mountLine { mountLine { point = strings.Copy(self.point) kind = strings.Copy(self.kind) } }
+}
+
+/// Undoes the octal escapes of the table of mounts.
+fn MountPointText(value String) String {
+    unescape(unescape(unescape(unescape(value, "\\040", " "), "\\011", "\t"), "\\012", "\n"), "\\134", "\\")
+}
+
+fn unescape(value String, mark String, plain String) String { cells.Join(plain, cells.Split(value, mark, 0)) }
+
+fn readMounts() cells.List<mountLine> {
+    const found = cells.NewList<mountLine>(
+        fn(value mountLine) mountLine { value.Clone() },
+        fn(left mountLine, right mountLine) bool { left.point == right.point }
+    )
+    const data = values.ReadFile("/proc/self/mounts") else problem {
+        discard problem
+        return found
+    }
+    for line in cells.Split(data.Text(), "\n", 0).Items() {
+        const fields = cells.Split(line, " ", 0)
+        if fields.Size() < 3 continue
+        found.Add(mountLine { point = MountPointText(fields.At(1)) kind = fields.At(2) })
+    }
+    found
+}
+
+fn isMounted(path String) bool {
+    for mount in readMounts().Items() {
+        if mount.point == path return true
+    }
+    false
+}
+
+/// Removes a file, or a folder with everything in it, without following symbolic links.
+fn removeTree(path String) void {
+    if linkTarget(path) != "" || !values.IsDirectory(path) {
+        discard values.RemoveFile(path)
+        return
+    }
+    match values.ListDirectory(path) {
+        Ok(names): {
+            for name in names.Items() { removeTree(values.JoinPath([strings.Copy(path), strings.Copy(name)])) }
+        }
+        Err(_): {}
+    }
+    discard gio.Rmdir(path)
+}
+
+/// Makes a controller that keeps its mounts, links and content below the given folders.
+fn NewControllerIn(runtimeBase String, linkBase String, cacheBase String) Controller {
+    Controller {
+        cell = cells.NewCell<controllerData>(controllerData {
+            runtimeBase = strings.Copy(runtimeBase)
+            linkBase = strings.Copy(linkBase)
+            cacheBase = strings.Copy(cacheBase)
+            config = LoadMountConfig()
+            mounts = cells.TextMap<MountedDrive>(fn(value MountedDrive) MountedDrive { value.Clone() })
+            mounting = cells.TextMap<Gate>(fn(value Gate) Gate { value.Clone() })
+            ejected = cells.TextSet()
+            stopping = false
+            changed = .None
+        })
+    }
+}
+
+fn NewController() Controller {
+    NewControllerIn(
+        values.JoinPath([gio.XdgUserRuntimeDir(), "singularity", "cloud"]),
+        values.JoinPath([values.HomeDirectory(), "Cloud"]),
+        values.JoinPath([values.UserCacheDirectory(), "singularity", "cloud"])
+    )
+}
+
+fn answerWith(results [appcore.Variant]) sinty.Variant { appcore.SintyVariant(appcore.VariantTuple(appcore.VariantsOf(results))) }
+
+fn nothing(result Result<bool, values.Fault>) Result<sinty.Variant, values.Fault> {
+    match result {
+        Ok(_): .Ok(sinty.VariantTuple0())
+        Err(problem): .Err(problem.Clone())
+    }
+}
+
+fn textAt(given appcore.Variant, index i32) String {
+    const value = given.GetChildValue(index)
+    if value.IsNull() || !value.IsOfType("s") return ""
+    value.GetString()
+}
+
+/// Runs one call of the bus and gives its results.
+fn Answer(controller Controller, method String, given appcore.Variant) Result<sinty.Variant, values.Fault> {
+    match method {
+        "ListMounts": { return .Ok(answerWith([controller.Describe()])) }
+        "Mount": { return nothing(controller.Mount(textAt(given, 0))) }
+        "Unmount": { return nothing(controller.Unmount(textAt(given, 0))) }
+        "SetKeepOffline": {
+            const list = given.GetChildValue(0)
+            const paths = cells.Texts()
+            var index i32 = 0
+            while index < list.NChildren() {
+                paths.Add(textAt(list, index))
+                index += 1
+            }
+            return nothing(controller.SetKeepOffline(paths, given.GetChildValue(1).GetBoolean()))
+        }
+        "GetLink": {
+            const url = controller.GetLink(textAt(given, 0)) else fault { return .Err(fault) }
+            return .Ok(answerWith([appcore.VariantString(url)]))
+        }
+        _: { return .Err(values.NewFault(sinty.BusErrorUnknownMethod(), "Unknown method " + method)) }
+    }
+}
+
+/// Puts the service on the bus.
+fn ExportMounts(bus sinty.Bus, controller Controller) Result<own sinty.Export, String> {
+    const speaker = bus.Share()
+    controller.OnChanged(fn() void capture($speaker) { speaker.Emit(mountPath(), mountName(), "MountsChanged", sinty.VariantTuple0()) })
+    const owner = controller.Clone()
+    bus.Export(mountPath(), mountXml(), mountName(), fn(call sinty.Invocation, parameters sinty.Variant) void capture($owner) {
+        const answering = owner.Clone()
+        const method = strings.Copy(call.Method)
+        const given = appcore.VariantFromSinty(parameters)
+        const reply = call.DeferReply()
+        const refuse = call.DeferFailure()
+        fibers.Start(fn() void capture($answering, $method, $given, $reply, $refuse) {
+            const results = Answer(answering, method, given) else fault {
+                refuse(fault.Code, fault.Message)
+                return
+            }
+            reply(.Ok(results))
+        })
+    })
+}

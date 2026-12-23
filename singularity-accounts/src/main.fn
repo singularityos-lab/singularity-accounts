@@ -1,0 +1,79 @@
+package main
+
+import linux
+import sinty
+import sinty.i18n
+import sinty.numeric
+import sinty.values
+import sit
+import sit.gio as gio
+import std.text
+import texts
+
+fn wakeCode() u64 { 1 }
+
+fn quitCode() u64 { 2 }
+
+fn logDomain() String { "singularity-accounts" }
+
+fn idleLimit() i64 {
+    const given = values.EnvironmentText("SINGULARITY_ACCOUNTS_IDLE") else { return 600 }
+    i64.From(numeric.ParseInt(given))
+}
+
+/// Ends the program once nobody has used the service for a while.
+fn watchIdle(accounts Service, limit i64, $quit fn() void) void {
+    const last = values.NewVar<i64>(values.MonotonicMicros(), fn(value i64) i64 { value })
+    const used = last.Clone()
+    accounts.OnTouched(fn() void capture($used) { used.Set(values.MonotonicMicros()) })
+    const ended = last.Clone()
+    accounts.OnEvent(fn(event ServiceEvent) void capture($ended) {
+        match event {
+            SignInFinished(_, _, _): ended.Set(values.MonotonicMicros())
+            _: {}
+        }
+    })
+    if limit <= 0 return
+    const watched = accounts.Clone()
+    discard sit.AddTimeoutSeconds(0, 30, fn() bool capture($watched, $last, $quit, limit) {
+        if watched.Busy() {
+            last.Set(values.MonotonicMicros())
+            return true
+        }
+        if (values.MonotonicMicros() - last.Get()) / 1000000 <= limit return true
+        quit()
+        false
+    })
+}
+
+fn main(args [String]) i32 {
+    discard linux.IgnoreBrokenPipes()
+    i18n.SetLocale("singularity-accounts", i18n.ProgramLocaleDirectory())
+    const runtime = sinty.Start(accountsName(), "")
+    const emitter = runtime.Emitter()
+    const application = sinty.NewApplication(accountsName(), runtime.Emitter(), true, wakeCode(), wakeCode())
+    application.Native.SetFlags(sit.ApplicationFlagsIsService() | sit.ApplicationFlagsNonUnique())
+    var program = texts.NewList()
+    program.Append("singularity-accounts")
+    for argument in args { program.Append(text.Copy(argument)) }
+    sinty.RunApplication($application, program, fn(application sinty.Application) i32 capture($runtime, emitter) {
+        const accounts = NewService(NewAccountStore(AccountStoreDefaultPath()))
+        const bus = sinty.SessionBus() else { return 0 }
+        const exported = ExportAccounts(bus, accounts) else problem {
+            gio.Critical(logDomain(), "cannot export the accounts service: " + problem)
+            return 0
+        }
+        const owner = bus.OwnNameWith(accountsName(), 4, fn() void capture(emitter) {
+            gio.Warning(logDomain(), "lost or could not own dev.sinty.Accounts")
+            emitter.Emit(quitCode())
+        })
+        watchIdle(accounts, idleLimit(), fn() void capture(emitter) { emitter.Emit(quitCode()) })
+        while true {
+            const event = runtime.Next() else { break }
+            if event.Code == quitCode() break
+        }
+        discard owner
+        discard exported
+        0
+    })
+}

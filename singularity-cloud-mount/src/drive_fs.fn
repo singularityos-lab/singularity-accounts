@@ -1,0 +1,1578 @@
+package main
+
+import sinty
+import sinty.cells
+import sinty.collections as col
+import sinty.fibers
+import sinty.numeric
+import sinty.platform
+import sinty.services
+import sinty.values
+import sit
+import sit.gio as gio
+import std.concurrent
+import std.format
+import std.text as strings
+
+fn folderKind() u32 { 16384 }
+
+fn fileKind() u32 { 32768 }
+
+fn exportPlaceholderSize() i64 { 4096 }
+
+fn XattrOffline() String { "user.singularity.offline" }
+
+fn XattrState() String { "user.singularity.state" }
+
+fn XattrAccount() String { "user.singularity.cloud-account" }
+
+fn XattrEntry() String { "user.singularity.cloud-id" }
+
+/// How long listings stay fresh and how much content is kept.
+struct MountConfig {
+    ListingTtl i32
+    CacheLimit u64
+    AttrValidity f64
+
+    fn Clone(self) MountConfig { MountConfig { ListingTtl = self.ListingTtl CacheLimit = self.CacheLimit AttrValidity = self.AttrValidity } }
+}
+
+fn megabytes(count i64) u64 { values.UlongOfI64(count * 1048576) }
+
+/// Reads the settings of the person and what the environment overrides.
+fn LoadMountConfig() MountConfig {
+    var config = MountConfig { ListingTtl = 30 CacheLimit = 2147483648 AttrValidity = 1.0 }
+    const file = platform.NewKeyFile()
+    match file.LoadFromFile(values.JoinPath([values.UserConfigDirectory(), "singularity", "cloud.conf"]), 0) {
+        Ok(_): {
+            if file.HasKey("Cache", "MaxSizeMB") {
+                match file.GetInt64("Cache", "MaxSizeMB") {
+                    Ok(size): { config.CacheLimit = megabytes(size) }
+                    Err(_): {}
+                }
+            }
+            if file.HasKey("Listing", "RefreshSeconds") {
+                match file.GetInteger("Listing", "RefreshSeconds") {
+                    Ok(seconds): { config.ListingTtl = seconds }
+                    Err(_): {}
+                }
+            }
+        }
+        Err(_): {}
+    }
+    match values.EnvironmentText("SINGULARITY_CLOUD_TTL") {
+        Some(given): { config.ListingTtl = numeric.ParseInt(given) }
+        None: {}
+    }
+    match values.EnvironmentText("SINGULARITY_CLOUD_CACHE_MB") {
+        Some(given): { config.CacheLimit = megabytes(numeric.ParseInt64(given)) }
+        None: {}
+    }
+    config
+}
+
+struct openFileData {
+    node Node
+    fd i32
+    writable bool
+    dirty bool
+}
+
+struct openFile implements cells.Handle<openFile> {
+    cell cells.Cell<openFileData>
+
+    fn Clone(self) openFile { openFile { cell = self.cell.Clone() } }
+
+    fn Same(self, other openFile) bool { self.cell.Same(other.cell) }
+
+    fn IsNull(self) bool { self.cell.IsNull() }
+
+    fn Id(self) u64 { self.cell.Id() }
+
+    fn node(self) Node { cells.Read(self.cell, fn(data openFileData) Node { data.node.Clone() }) }
+
+    fn fd(self) i32 { cells.Read(self.cell, fn(data openFileData) i32 { data.fd }) }
+
+    fn writable(self) bool { cells.Read(self.cell, fn(data openFileData) bool { data.writable }) }
+
+    fn dirty(self) bool { cells.Read(self.cell, fn(data openFileData) bool { data.dirty }) }
+
+    fn markDirty(self) void { self.cell.Edit(fn(&data openFileData) void { data.dirty = true }) }
+}
+
+struct meterData {
+    done i64
+    total i64
+}
+
+struct meter implements cells.Handle<meter> {
+    cell cells.Cell<meterData>
+
+    fn Clone(self) meter { meter { cell = self.cell.Clone() } }
+
+    fn Same(self, other meter) bool { self.cell.Same(other.cell) }
+
+    fn IsNull(self) bool { self.cell.IsNull() }
+
+    fn Id(self) u64 { self.cell.Id() }
+
+    fn done(self) i64 { cells.Read(self.cell, fn(data meterData) i64 { data.done }) }
+
+    fn total(self) i64 { cells.Read(self.cell, fn(data meterData) i64 { data.total }) }
+
+    fn track(self, done i64, total i64) void {
+        self.cell.Edit(fn(&data meterData) void capture(done, total) {
+            data.done = done
+            if total > 0 { data.total = total }
+        })
+    }
+}
+
+/// One name of an open folder.
+struct listedName {
+    name String
+    ino u64
+    mode u32
+
+    fn Clone(self) listedName { listedName { name = strings.Copy(self.name) ino = self.ino mode = self.mode } }
+}
+
+struct driveFsData {
+    account sinty.Account
+    drive services.CloudDrive
+    mountpoint String
+    config MountConfig
+    cache ContentCache
+    table NodeTable
+    online bool
+    status String
+    pendingUploads i32
+    transferred i64
+    transferSize i64
+    quotaUsed i64
+    quotaTotal i64
+    session Option<Session>
+    files cells.Map<String, openFile>
+    folders cells.Map<String, cells.List<listedName>>
+    downloads cells.Map<String, Gate>
+    retry cells.List<Node>
+    nextHandle u64
+    transfers i32
+    meters cells.List<meter>
+    meterSource u32
+    retrySource u32
+    quotaAt i64
+    quotaRunning bool
+    resuming bool
+    stopped bool
+    stop concurrent.CancellationSource
+    changed Option<sinty.Action>
+    closed Option<sinty.Action>
+}
+
+struct driven<T> {
+    drive services.CloudDrive
+    value T
+}
+
+/// Runs work with the drive on a worker while the running work waits, and keeps what the drive learned.
+fn onDrive<T transferable>(owner DriveFs, $work transferable fn(&services.CloudDrive) T) T {
+    const copy = owner.Drive()
+    const outcome = fibers.InWorker<driven<T>>(fn() driven<T> capture($copy, $work) {
+        var used = copy.Clone()
+        const value = work(&used)
+        driven<T> { drive = $used value = $value }
+    })
+    const driven { drive as used value } = outcome
+    owner.setDrive(used)
+    value
+}
+
+fn cloudResult<T>($result Result<T, services.CloudError>) Result<T, FsFault> {
+    match result {
+        Ok(value): .Ok($value)
+        Err(problem): .Err(CloudFault(problem))
+    }
+}
+
+/// The files of one account as a file system.
+struct DriveFs implements cells.Handle<DriveFs> {
+    cell cells.Cell<driveFsData>
+
+    fn Clone(self) DriveFs { DriveFs { cell = self.cell.Clone() } }
+
+    fn Same(self, other DriveFs) bool { self.cell.Same(other.cell) }
+
+    fn IsNull(self) bool { self.cell.IsNull() }
+
+    fn Id(self) u64 { self.cell.Id() }
+
+    fn Account(self) sinty.Account { cells.Read(self.cell, fn(data driveFsData) sinty.Account { data.account.Clone() }) }
+
+    fn Drive(self) services.CloudDrive { cells.Read(self.cell, fn(data driveFsData) services.CloudDrive { data.drive.Clone() }) }
+
+    fn setDrive(self, drive services.CloudDrive) void { self.cell.Edit(fn(&data driveFsData) void capture(drive) { data.drive = drive.Clone() }) }
+
+    fn Mountpoint(self) String { cells.Read(self.cell, fn(data driveFsData) String { strings.Copy(data.mountpoint) }) }
+
+    fn Config(self) MountConfig { cells.Read(self.cell, fn(data driveFsData) MountConfig { data.config.Clone() }) }
+
+    fn Cache(self) ContentCache { cells.Read(self.cell, fn(data driveFsData) ContentCache { data.cache.Clone() }) }
+
+    fn Table(self) NodeTable { cells.Read(self.cell, fn(data driveFsData) NodeTable { data.table.Clone() }) }
+
+    fn Online(self) bool { cells.Read(self.cell, fn(data driveFsData) bool { data.online }) }
+
+    fn Status(self) String { cells.Read(self.cell, fn(data driveFsData) String { strings.Copy(data.status) }) }
+
+    fn PendingUploads(self) i32 { cells.Read(self.cell, fn(data driveFsData) i32 { data.pendingUploads }) }
+
+    fn Transferred(self) i64 { cells.Read(self.cell, fn(data driveFsData) i64 { data.transferred }) }
+
+    fn TransferSize(self) i64 { cells.Read(self.cell, fn(data driveFsData) i64 { data.transferSize }) }
+
+    fn QuotaUsed(self) i64 { cells.Read(self.cell, fn(data driveFsData) i64 { data.quotaUsed }) }
+
+    fn QuotaTotal(self) i64 { cells.Read(self.cell, fn(data driveFsData) i64 { data.quotaTotal }) }
+
+    fn files(self) cells.Map<String, openFile> { cells.Read(self.cell, fn(data driveFsData) cells.Map<String, openFile> { data.files.Clone() }) }
+
+    fn folders(self) cells.Map<String, cells.List<listedName>> {
+        cells.Read(self.cell, fn(data driveFsData) cells.Map<String, cells.List<listedName>> { data.folders.Clone() })
+    }
+
+    fn downloads(self) cells.Map<String, Gate> { cells.Read(self.cell, fn(data driveFsData) cells.Map<String, Gate> { data.downloads.Clone() }) }
+
+    fn retry(self) cells.List<Node> { cells.Read(self.cell, fn(data driveFsData) cells.List<Node> { data.retry.Clone() }) }
+
+    fn meters(self) cells.List<meter> { cells.Read(self.cell, fn(data driveFsData) cells.List<meter> { data.meters.Clone() }) }
+
+    fn stopped(self) bool { cells.Read(self.cell, fn(data driveFsData) bool { data.stopped }) }
+
+    fn resuming(self) bool { cells.Read(self.cell, fn(data driveFsData) bool { data.resuming }) }
+
+    fn setResuming(self, value bool) void { self.cell.Edit(fn(&data driveFsData) void capture(value) { data.resuming = value }) }
+
+    fn token(self) concurrent.Cancellation { cells.Read(self.cell, fn(data driveFsData) concurrent.Cancellation { data.stop.Token() }) }
+
+    fn addTransfers(self, count i32) void { self.cell.Edit(fn(&data driveFsData) void capture(count) { data.transfers += count }) }
+
+    fn takeHandle(self) u64 {
+        self.cell.Edit(fn(&data driveFsData) u64 {
+            const taken = data.nextHandle + 0
+            data.nextHandle += 1
+            taken
+        })
+    }
+
+    /// Calls a function whenever the state shown to people changes.
+    fn OnChanged(self, $handler fn() void) void {
+        const step = sinty.NewAction($handler)
+        self.cell.Edit(fn(&data driveFsData) void capture(step) { data.changed = .Some(step.Clone()) })
+    }
+
+    /// Calls a function when the file system was unmounted by someone else.
+    fn OnClosed(self, $handler fn() void) void {
+        const step = sinty.NewAction($handler)
+        self.cell.Edit(fn(&data driveFsData) void capture(step) { data.closed = .Some(step.Clone()) })
+    }
+
+    fn stateChanged(self) void {
+        const step = cells.Read(self.cell, fn(data driveFsData) Option<sinty.Action> { copyAction(data.changed) }) else { return }
+        step.Call()
+    }
+
+    fn sessionClosed(self) void {
+        const step = cells.Read(self.cell, fn(data driveFsData) Option<sinty.Action> { copyAction(data.closed) }) else { return }
+        step.Call()
+    }
+
+    /// Mounts the drive.
+    fn Start(self) Result<bool, String> {
+        const asked = self.Clone()
+        const ended = self.Clone()
+        const session = OpenSession(self.Mountpoint(), "singularity-cloud:" + self.Account().Id(), fn($request Request) void capture($asked) {
+            asked.answer($request)
+        }, fn() void capture($ended) {
+            const owner = ended.Clone()
+            discard sit.AddIdle(200, fn() bool capture($owner) {
+                owner.sessionClosed()
+                false
+            })
+        }) else { return .Err("the file system could not be mounted at " + self.Mountpoint()) }
+        var pending Option<Session> = .Some($session)
+        self.cell.Edit(fn(&data driveFsData) void capture(&pending) { data.session = replace pending with .None })
+        const watched = self.Clone()
+        sinty.OnNetworkChanged(fn(available bool) void capture($watched) {
+            if !available || watched.stopped() return
+            watched.Table().RootValue().SetListedAt(-1)
+            watched.retryNow()
+        })
+        const resumed = self.Clone()
+        fibers.Start(fn() void capture($resumed) { resumed.resumeDirty() })
+        const measured = self.Clone()
+        fibers.Start(fn() void capture($measured) { measured.RefreshQuota() })
+        .Ok(true)
+    }
+
+    /// Unmounts the drive and keeps what is not uploaded yet for the next start.
+    fn Stop(self) void {
+        const retrying = self.cell.Edit(fn(&data driveFsData) u32 {
+            data.stop.Cancel()
+            data.stopped = true
+            const source = data.retrySource + 0
+            data.retrySource = 0
+            source
+        })
+        if retrying != 0 { discard sit.RemoveSource(retrying) }
+        const files = self.files()
+        for file in files.Values().Items() { FileClose(file.fd()) }
+        files.Clear()
+        const session = self.cell.Edit(fn(&data driveFsData) Option<Session> { replace data.session with .None })
+        discard session
+        self.Cache().Save()
+    }
+
+    fn markOnline(self) void {
+        if self.Online() return
+        self.cell.Edit(fn(&data driveFsData) void { data.online = true })
+        self.updateStatus()
+        self.retryNow()
+    }
+
+    fn markOffline(self) void {
+        if !self.Online() return
+        self.cell.Edit(fn(&data driveFsData) void { data.online = false })
+        self.updateStatus()
+        self.scheduleRetry()
+    }
+
+    fn updateStatus(self) void {
+        const pending = self.Cache().DirtyRecords().Size()
+        const busy = cells.Read(self.cell, fn(data driveFsData) bool { data.transfers > 0 }) || pending > 0
+        var next = "online"
+        if busy { next = "syncing" }
+        if !self.Online() { next = "offline" }
+        if !self.Account().Healthy() { next = "attention" }
+        if next == self.Status() && pending == self.PendingUploads() return
+        self.cell.Edit(fn(&data driveFsData) void capture(next, pending) {
+            data.status = strings.Copy(next)
+            data.pendingUploads = pending
+        })
+        self.stateChanged()
+    }
+
+    /// Takes the new state of the account.
+    fn AccountUpdated(self, account sinty.Account) void {
+        self.cell.Edit(fn(&data driveFsData) void capture(account) { data.account = account.Clone() })
+        self.updateStatus()
+    }
+
+    fn beginMeter(self, total i64) meter {
+        const made = meter { cell = cells.NewCell<meterData>(meterData { done = 0 total = total }) }
+        self.meters().Add(made.Clone())
+        self.queueMeters()
+        made
+    }
+
+    fn endMeter(self, ended meter) void {
+        discard self.meters().Remove(ended)
+        self.queueMeters()
+    }
+
+    fn queueMeters(self) void {
+        if cells.Read(self.cell, fn(data driveFsData) bool { data.meterSource != 0 }) return
+        const owner = self.Clone()
+        const source = sit.AddTimeout(0, 400, fn() bool capture($owner) {
+            owner.measure()
+            false
+        })
+        self.cell.Edit(fn(&data driveFsData) void capture(source) { data.meterSource = source })
+    }
+
+    fn measure(self) void {
+        self.cell.Edit(fn(&data driveFsData) void { data.meterSource = 0 })
+        var done i64 = 0
+        var size i64 = 0
+        for one in self.meters().Items() {
+            done += one.done()
+            size += values.MaxLong(one.total(), one.done())
+        }
+        if done == self.Transferred() && size == self.TransferSize() return
+        self.cell.Edit(fn(&data driveFsData) void capture(done, size) {
+            data.transferred = done
+            data.transferSize = size
+        })
+        self.stateChanged()
+    }
+
+    fn factsOf(self, node Node) NodeFacts {
+        const remote = modifiedOf(node.Entry())
+        const modified = remote if remote != 0 && !node.Dirty() else (node.LocalMtime() if node.LocalMtime() > 0 else remote)
+        if node.IsDir() return NodeFacts { Ino = node.Ino() Mode = folderKind() | 448 Links = 2 Size = 4096 Modified = modified }
+        const rights u32 = 256 if node.IsExport() else 384
+        NodeFacts { Ino = node.Ino() Mode = fileKind() | rights Links = 1 Size = self.bytesOf(node) Modified = modified }
+    }
+
+    fn validityOf(self, node Node) f64 { 0.0 if node.IsExport() else self.Config().AttrValidity }
+
+    fn replyAttr(self, request Request, node Node) void {
+        request.Describe(self.factsOf(node))
+        request.ReplyAttr(self.validityOf(node))
+    }
+
+    fn bytesOf(self, node Node) i64 {
+        const remote = match node.Entry() {
+            Some(entry): entry.Size
+            None: -1
+        }
+        const local = node.Dirty() || node.Uploading() || node.OpenWriters() > 0 || node.IsExport() || remote < 0
+        if local && node.CacheKey() != "" {
+            const size = localSize(self.Cache().FilePath(node.CacheKey()))
+            if size >= 0 return size
+        }
+        if node.IsExport() return exportPlaceholderSize()
+        remote if remote >= 0 else 0
+    }
+
+    fn prefetchExports(self, folder Node) void {
+        var queued = 0
+        for child in self.Table().Children(folder.Ino()).Items() {
+            if !child.IsExport() || self.Cache().HasContent(child.CacheKey()) continue
+            if queued >= 20 break
+            queued += 1
+            self.fetchInBackground(child)
+        }
+    }
+
+    fn demand(self, ino u64) Result<Node, FsFault> {
+        const node = self.Table().Get(ino)
+        if node.IsNull() || node.Deleted() return .Err(FsError(codeNoEntry()))
+        .Ok(node)
+    }
+
+    fn demandFolder(self, ino u64) Result<Node, FsFault> {
+        const node = self.demand(ino) else fault { return .Err(fault) }
+        if !node.IsDir() return .Err(FsError(codeNotFolder()))
+        .Ok(node)
+    }
+
+    fn answer(self, $request Request) void {
+        const owner = self.Clone()
+        fibers.Start(fn() void capture($owner, $request) {
+            const done = owner.perform(request) else fault {
+                if fault.Errno == codeInputOutput() { values.Warn(owner.Account().Id() + ": " + fault.Message) }
+                request.ReplyErr(fault.Errno)
+                return
+            }
+            discard done
+        })
+    }
+
+    fn perform(self, request Request) Result<bool, FsFault> {
+        const op = request.Op()
+        if op == OpLookup() return self.lookup(request)
+        if op == OpGetattr() return self.getattr(request)
+        if op == OpSetattr() return self.setattr(request)
+        if op == OpOpendir() return self.openFolder(request)
+        if op == OpReaddir() return self.readFolder(request)
+        if op == OpReleasedir() {
+            discard self.folders().Unset(format.U64(request.Handle()))
+            request.ReplyErr(0)
+            return .Ok(true)
+        }
+        if op == OpOpen() return self.openNode(request)
+        if op == OpRead() return self.read(request)
+        if op == OpWrite() return self.write(request)
+        if op == OpFlush() {
+            request.ReplyErr(0)
+            return .Ok(true)
+        }
+        if op == OpFsync() return self.fsync(request)
+        if op == OpRelease() return self.release(request)
+        if op == OpCreate() return self.create(request)
+        if op == OpMkdir() return self.mkdir(request)
+        if op == OpUnlink() return self.unlink(request)
+        if op == OpRmdir() return self.rmdir(request)
+        if op == OpRename() return self.rename(request)
+        if op == OpStatfs() return self.statfs(request)
+        if op == OpGetxattr() return self.getxattr(request)
+        if op == OpSetxattr() return self.setxattr(request)
+        if op == OpListxattr() return self.listxattr(request)
+        if op == OpRemovexattr() return self.removexattr(request)
+        request.ReplyErr(codeNoSystem())
+        .Ok(true)
+    }
+
+    /// Reads a folder from the server when what is known is too old.
+    fn EnsureListing(self, folder Node, force bool) Result<bool, FsFault> {
+        if !folder.IsDir() return .Ok(true)
+        const entry = folder.Entry() else { return .Ok(true) }
+        while folder.Listing() { folder.Gate().Wait() }
+        const ttl = i64.From(self.Config().ListingTtl) * 1000000
+        if !force && folder.ListedAt() >= 0 && values.MonotonicMicros() - folder.ListedAt() < ttl return .Ok(true)
+        folder.SetListing(true)
+        const listed = self.listRemote(folder, entry.Id, ttl)
+        folder.SetListing(false)
+        folder.Gate().Open()
+        listed
+    }
+
+    fn listRemote(self, folder Node, id String, ttl i64) Result<bool, FsFault> {
+        const token = self.token()
+        const wanted = strings.Copy(id)
+        const answer = onDrive<Result<col.Vec<services.CloudEntry>, services.CloudError>>(
+            self,
+            fn(&drive services.CloudDrive) Result<col.Vec<services.CloudEntry>, services.CloudError> capture($wanted, $token) { drive.List(wanted, token) }
+        )
+        const found = answer else problem {
+            const fault = CloudFault(problem)
+            if !fault.Network return .Err(fault)
+            self.markOffline()
+            const again = values.MonotonicMicros() - ttl + 5000000
+            if folder.ListedAt() < 0 {
+                const stored = self.Cache().LoadListing(id) else { return .Err(fault) }
+                self.mergeListing(folder, id, stored)
+            }
+            folder.SetListedAt(again)
+            return .Ok(true)
+        }
+        const entries = entryList()
+        for one in found { entries.Add(NamesApplyExport(one)) }
+        self.Cache().StoreListing(id, entries)
+        self.mergeListing(folder, id, entries)
+        folder.SetListedAt(values.MonotonicMicros())
+        self.markOnline()
+        .Ok(true)
+    }
+
+    fn mergeListing(self, folder Node, folderId String, entries cells.List<services.CloudEntry>) void {
+        const table = self.Table()
+        const cache = self.Cache()
+        const seen = cells.TextSet()
+        for named in NamesAssign(entries).Items() {
+            discard seen.Add(strings.Copy(named.Name))
+            const entry = withParent(named.Entry, folderId)
+            var node = table.Child(folder.Ino(), named.Name)
+            if !node.IsNull() && node.IsDir() != entry.IsFolder {
+                if node.KeepsLocalState() continue
+                table.Remove(node)
+                node = NoNode()
+            }
+            if node.IsNull() {
+                node = table.Add(folder.Ino(), named.Name, entry.IsFolder, .Some(entry.Clone()))
+                node.SetCacheKey(entry.Id)
+            } else {
+                if !node.Dirty() && !node.Uploading() {
+                    if idOf(node.Entry()) != entry.Id {
+                        if node.CacheKey() != "" && node.CacheKey() != entry.Id { cache.Rekey(node.CacheKey(), entry.Id) }
+                        node.SetCacheKey(entry.Id)
+                    }
+                    node.SetEntry(.Some(entry.Clone()))
+                }
+            }
+            if !node.IsDir() && !node.Dirty() && cache.IsPinned(node.CacheKey()) {
+                const record = cache.Lookup(node.CacheKey())
+                if record.IsNull() || !record.Complete() || record.Version() != versionOf(entry) { self.fetchInBackground(node) }
+            }
+        }
+        const pinned = cache.IsPinned(folder.CacheKey())
+        for child in table.Children(folder.Ino()).Items() {
+            if !seen.Has(child.Name()) && !child.KeepsLocalState() {
+                table.Remove(child)
+                continue
+            }
+            if !pinned || cache.IsPinned(child.CacheKey()) continue
+            if child.IsDir() {
+                self.KeepOfflineSoon(child, true)
+                continue
+            }
+            if idOf(child.Entry()) == "" continue
+            cache.SetPinned(child.CacheKey(), true)
+            self.fetchInBackground(child)
+        }
+    }
+
+    fn fetchInBackground(self, node Node) void {
+        const owner = self.Clone()
+        const wanted = node.Clone()
+        fibers.Start(fn() void capture($owner, $wanted) { discard owner.EnsureContent(wanted) })
+    }
+
+    fn lookup(self, request Request) Result<bool, FsFault> {
+        const folder = self.demandFolder(request.Parent()) else fault { return .Err(fault) }
+        const listed = self.EnsureListing(folder, false) else fault { return .Err(fault) }
+        discard listed
+        const child = self.Table().Child(folder.Ino(), request.Name())
+        if child.IsNull() return .Err(FsError(codeNoEntry()))
+        self.replyEntry(request, child)
+        .Ok(true)
+    }
+
+    fn replyEntry(self, request Request, node Node) void {
+        request.Describe(self.factsOf(node))
+        request.ReplyEntry(self.validityOf(node))
+    }
+
+    fn getattr(self, request Request) Result<bool, FsFault> {
+        const node = self.demand(request.Ino()) else fault { return .Err(fault) }
+        self.replyAttr(request, node)
+        .Ok(true)
+    }
+
+    fn openFolder(self, request Request) Result<bool, FsFault> {
+        const folder = self.demandFolder(request.Ino()) else fault { return .Err(fault) }
+        const listed = self.EnsureListing(folder, false) else fault { return .Err(fault) }
+        discard listed
+        if self.Online() { self.prefetchExports(folder) }
+        const names = cells.NewList<listedName>(
+            fn(value listedName) listedName { value.Clone() },
+            fn(left listedName, right listedName) bool { left.ino == right.ino && left.name == right.name }
+        )
+        names.Add(listedName { name = "." ino = folder.Ino() mode = folderKind() })
+        names.Add(listedName { name = ".." ino = folder.Parent() mode = folderKind() })
+        for child in self.Table().Children(folder.Ino()).Items() {
+            names.Add(listedName { name = child.Name() ino = child.Ino() mode = folderKind() if child.IsDir() else fileKind() })
+        }
+        const handle = self.takeHandle()
+        self.folders().Set(format.U64(handle), names)
+        request.ReplyOpen(handle, false)
+        .Ok(true)
+    }
+
+    fn readFolder(self, request Request) Result<bool, FsFault> {
+        const names = self.folders().Get(format.U64(request.Handle())) else { return .Err(FsError(codeBadDescriptor())) }
+        request.BeginDir()
+        var index = i32.From(request.Offset()) else { return .Err(FsError(codeInvalid())) }
+        while index < names.Size() {
+            const one = names.At(index)
+            if !request.AddName(one.name, one.ino, one.mode, i64.From(index) + 1) break
+            index += 1
+        }
+        request.ReplyDir()
+        .Ok(true)
+    }
+
+    /// Makes sure the content of a file is in the cache and returns its path.
+    fn EnsureContent(self, node Node) Result<String, FsFault> {
+        const cache = self.Cache()
+        const key = node.CacheKey()
+        const path = cache.PreparePath(key)
+        if node.Dirty() || node.Uploading() return localCopy(path)
+        const entry = node.Entry() else { return localCopy(path) }
+        while true {
+            const running = self.downloads().Get(key) else { break }
+            running.Wait()
+        }
+        const present = cache.HasContent(key)
+        if present && cache.Lookup(key).Version() == versionOf(entry) {
+            cache.Touch(key)
+            return .Ok(path)
+        }
+        if present && !self.Online() return .Ok(path)
+        const gate = NewGate()
+        self.downloads().Set(strings.Copy(key), gate.Clone())
+        self.addTransfers(1)
+        self.updateStatus()
+        const part = path + ".part"
+        const fetched = self.download(entry, part, path)
+        if fetched.IsOk() {
+            cache.Commit(key, versionOf(entry), localSize(path))
+            self.markOnline()
+        } else {
+            discard values.RemoveFile(part)
+        }
+        discard self.downloads().Unset(key)
+        self.addTransfers(-1)
+        gate.Open()
+        self.updateStatus()
+        const done = fetched else fault {
+            if fault.Network {
+                self.markOffline()
+                if present return .Ok(path)
+            }
+            return .Err(fault)
+        }
+        discard done
+        self.evict()
+        .Ok(path)
+    }
+
+    fn download(self, entry services.CloudEntry, part String, path String) Result<bool, FsFault> {
+        const measured = self.beginMeter(entry.Size)
+        const progress = self.progressOf(measured)
+        const reporter = progress.Clone()
+        const token = self.token()
+        const wanted = entry.Clone()
+        const destination = strings.Copy(part)
+        const answer = onDrive<Result<void, services.CloudError>>(
+            self,
+            fn(&drive services.CloudDrive) Result<void, services.CloudError> capture($wanted, $destination, $token, $reporter) {
+                drive.Download(wanted, destination, token, fn(done i64, total i64) void capture(reporter) { reporter.Report(done, total) })
+            }
+        )
+        progress.Close()
+        self.endMeter(measured)
+        match answer {
+            Ok: {}
+            Err(problem): { return .Err(CloudFault(problem)) }
+        }
+        if values.RenameFile(part, path) != 0 return .Err(FsError(codeInputOutput()))
+        .Ok(true)
+    }
+
+    fn progressOf(self, measured meter) sinty.WorkerProgress {
+        const owner = self.Clone()
+        const tracked = measured.Clone()
+        sinty.NewWorkerProgress(fn(done i64, total i64) void capture($owner, $tracked) {
+            tracked.track(done, total)
+            owner.queueMeters()
+        })
+    }
+
+    fn evict(self) void {
+        const files = self.files()
+        const downloads = self.downloads()
+        discard self.Cache().Evict(fn(key String) bool capture(files, downloads) {
+            for file in files.Values().Items() {
+                if file.node().CacheKey() == key return true
+            }
+            downloads.Has(key)
+        })
+    }
+
+    fn openLocal(self, node Node, path String, writable bool) Result<openFile, FsFault> {
+        const fd = FileOpen(path, writable)
+        if fd < 0 return .Err(FsError(0 - fd))
+        node.SetOpenCount(node.OpenCount() + 1)
+        if writable { node.SetOpenWriters(node.OpenWriters() + 1) }
+        .Ok(openFile { cell = cells.NewCell<openFileData>(openFileData { node = node.Clone() fd = fd writable = writable dirty = false }) })
+    }
+
+    fn register(self, file openFile) u64 {
+        const handle = self.takeHandle()
+        self.files().Set(format.U64(handle), file.Clone())
+        handle
+    }
+
+    fn emptyLocalCopy(self, node Node) Result<String, FsFault> {
+        const path = self.Cache().PreparePath(node.CacheKey())
+        const written = values.WriteFile(path, values.OctetsOfText("")) else problem {
+            var fault = FsError(codeInputOutput())
+            fault.Message = strings.Copy(problem.Message)
+            return .Err(fault)
+        }
+        discard written
+        .Ok(path)
+    }
+
+    fn markDirty(self, node Node) void {
+        node.SetDirty(true)
+        node.SetLocalMtime(values.RealMicros() / 1000000)
+        const parent = self.Table().Get(node.Parent())
+        const parentId = "" if parent.IsNull() else idOf(parent.Entry())
+        self.Cache().SetDirty(node.CacheKey(), true, parentId, NamesRemoteName(node.Name(), node.Entry()))
+        self.updateStatus()
+    }
+
+    fn openNode(self, request Request) Result<bool, FsFault> {
+        const node = self.demand(request.Ino()) else fault { return .Err(fault) }
+        if node.IsDir() return .Err(FsError(codeIsFolder()))
+        const writable = (request.Flags() & 3) != 0
+        if writable && node.IsExport() return .Err(FsError(codeAccess()))
+        const truncate = writable && (request.Flags() & 512) != 0
+        if truncate { node.WaitIdle() }
+        const ready = self.emptyLocalCopy(node) if truncate else self.EnsureContent(node)
+        const path = ready else fault { return .Err(fault) }
+        const file = self.openLocal(node, path, writable) else fault { return .Err(fault) }
+        if truncate {
+            file.markDirty()
+            self.markDirty(node)
+        }
+        request.ReplyOpen(self.register(file), node.IsExport())
+        .Ok(true)
+    }
+
+    fn fileOf(self, request Request) openFile {
+        values.ValueOr<openFile>(self.files().Get(format.U64(request.Handle())), openFile { cell = cells.NullCell<openFileData>() })
+    }
+
+    fn read(self, request Request) Result<bool, FsFault> {
+        const file = self.fileOf(request)
+        if file.IsNull() return .Err(FsError(codeBadDescriptor()))
+        request.ReplyFile(file.fd())
+        .Ok(true)
+    }
+
+    fn write(self, request Request) Result<bool, FsFault> {
+        const file = self.fileOf(request)
+        if file.IsNull() || !file.writable() return .Err(FsError(codeBadDescriptor()))
+        const written = request.WriteInto(file.fd())
+        if written < 0 return .Err(FsError(errnoOf(written)))
+        if !file.dirty() {
+            file.markDirty()
+            self.markDirty(file.node())
+        }
+        request.ReplyWrite(values.UlongOfI64(written))
+        .Ok(true)
+    }
+
+    fn release(self, request Request) Result<bool, FsFault> {
+        const file = self.fileOf(request)
+        discard self.files().Unset(format.U64(request.Handle()))
+        request.ReplyErr(0)
+        if file.IsNull() return .Ok(true)
+        FileClose(file.fd())
+        const node = file.node()
+        node.SetOpenCount(node.OpenCount() - 1)
+        if file.writable() { node.SetOpenWriters(node.OpenWriters() - 1) }
+        if node.Dirty() && node.OpenWriters() == 0 && !node.Deleted() { self.scheduleUpload(node) }
+        .Ok(true)
+    }
+
+    fn fsync(self, request Request) Result<bool, FsFault> {
+        const file = self.fileOf(request)
+        if file.IsNull() return .Err(FsError(codeBadDescriptor()))
+        FileSync(file.fd())
+        const node = file.node()
+        if node.Dirty() {
+            node.WaitIdle()
+            if node.Dirty() && !self.uploadNode(node, true) {
+                return .Err(FsError(codeInputOutput() if self.Online() else codeUnreachable()))
+            }
+        }
+        request.ReplyErr(0)
+        .Ok(true)
+    }
+
+    fn setattr(self, request Request) Result<bool, FsFault> {
+        const node = self.demand(request.Ino()) else fault { return .Err(fault) }
+        if request.SetsSize() {
+            const resized = self.resize(request, node) else fault { return .Err(fault) }
+            discard resized
+        }
+        self.replyAttr(request, node)
+        .Ok(true)
+    }
+
+    fn resize(self, request Request, node Node) Result<bool, FsFault> {
+        if node.IsDir() return .Err(FsError(codeIsFolder()))
+        if node.IsExport() return .Err(FsError(codeAccess()))
+        const file = self.fileOf(request) if request.HasHandle() else openFile { cell = cells.NullCell<openFileData>() }
+        if !file.IsNull() && file.writable() {
+            const code = FileResize(file.fd(), request.AttrSize())
+            if code != 0 return .Err(FsError(0 - code))
+            if !file.dirty() {
+                file.markDirty()
+                self.markDirty(node)
+            }
+            return .Ok(true)
+        }
+        node.WaitIdle()
+        const ready = self.emptyLocalCopy(node) if request.AttrSize() == 0 else self.EnsureContent(node)
+        const path = ready else fault { return .Err(fault) }
+        const code = PathResize(path, request.AttrSize())
+        if code != 0 return .Err(FsError(0 - code))
+        self.markDirty(node)
+        if node.OpenWriters() == 0 { self.scheduleUpload(node) }
+        .Ok(true)
+    }
+
+    fn create(self, request Request) Result<bool, FsFault> {
+        const folder = self.demandFolder(request.Parent()) else fault { return .Err(fault) }
+        discard self.EnsureListing(folder, false)
+        const name = request.Name()
+        if NamesIsReserved(name, folder.Ino() == NodeTableRoot()) return .Err(FsError(codeNotPermitted()))
+        const existing = self.Table().Child(folder.Ino(), name)
+        var node = existing.Clone()
+        if existing.IsNull() {
+            node = self.Table().Add(folder.Ino(), name, false, .None)
+            node.SetCacheKey("pending:" + values.NewUuid())
+        } else {
+            if (request.Flags() & 128) != 0 return .Err(FsError(codeExists()))
+            if existing.IsDir() return .Err(FsError(codeIsFolder()))
+            if existing.IsExport() return .Err(FsError(codeAccess()))
+            existing.WaitIdle()
+        }
+        const keep = !existing.IsNull() && (request.Flags() & 512) == 0
+        const ready = self.EnsureContent(node) if keep else self.emptyLocalCopy(node)
+        const path = ready else fault { return .Err(fault) }
+        const file = self.openLocal(node, path, true) else fault { return .Err(fault) }
+        if !keep {
+            file.markDirty()
+            self.markDirty(node)
+        }
+        request.Describe(self.factsOf(node))
+        request.ReplyCreate(self.validityOf(node), self.register(file))
+        .Ok(true)
+    }
+
+    fn mkdir(self, request Request) Result<bool, FsFault> {
+        const folder = self.demandFolder(request.Parent()) else fault { return .Err(fault) }
+        const listed = self.EnsureListing(folder, false) else fault { return .Err(fault) }
+        discard listed
+        const name = request.Name()
+        if NamesIsReserved(name, folder.Ino() == NodeTableRoot()) return .Err(FsError(codeNotPermitted()))
+        if !self.Table().Child(folder.Ino(), name).IsNull() return .Err(FsError(codeExists()))
+        const parent = idOf(folder.Entry())
+        const wanted = strings.Copy(parent)
+        const label = strings.Copy(name)
+        const answer = onDrive<Result<services.CloudEntry, services.CloudError>>(
+            self,
+            fn(&drive services.CloudDrive) Result<services.CloudEntry, services.CloudError> capture($wanted, $label) { drive.CreateFolder(wanted, label) }
+        )
+        const made = cloudResult<services.CloudEntry>($answer) else fault { return .Err(fault) }
+        self.markOnline()
+        const entry = withParent(made, parent)
+        const node = self.Table().Add(folder.Ino(), name, true, .Some(entry.Clone()))
+        node.SetCacheKey(entry.Id)
+        node.SetListedAt(values.MonotonicMicros())
+        self.replyEntry(request, node)
+        .Ok(true)
+    }
+
+    fn unlink(self, request Request) Result<bool, FsFault> {
+        const folder = self.demandFolder(request.Parent()) else fault { return .Err(fault) }
+        discard self.EnsureListing(folder, false)
+        const node = self.Table().Child(folder.Ino(), request.Name())
+        if node.IsNull() return .Err(FsError(codeNoEntry()))
+        if node.IsDir() return .Err(FsError(codeIsFolder()))
+        const removed = self.removeNode(node) else fault { return .Err(fault) }
+        discard removed
+        request.ReplyErr(0)
+        .Ok(true)
+    }
+
+    fn deleteRemote(self, entry services.CloudEntry) Result<bool, FsFault> {
+        const gone = entry.Clone()
+        const answer = onDrive<Result<void, services.CloudError>>(
+            self,
+            fn(&drive services.CloudDrive) Result<void, services.CloudError> capture($gone) { drive.Delete(gone) }
+        )
+        match answer {
+            Ok: .Ok(true)
+            Err(problem): .Err(CloudFault(problem))
+        }
+    }
+
+    fn removeNode(self, node Node) Result<bool, FsFault> {
+        node.WaitIdle()
+        match node.Entry() {
+            Some(entry): {
+                match self.deleteRemote(entry) {
+                    Ok(_): self.markOnline()
+                    Err(fault): {
+                        if !fault.Missing return .Err(fault.Clone())
+                    }
+                }
+            }
+            None: {}
+        }
+        const cache = self.Cache()
+        discard self.retry().Remove(node)
+        cache.Remove(node.CacheKey())
+        for below in self.Table().Descendants(node).Items() {
+            if below.CacheKey() != "" { cache.Remove(below.CacheKey()) }
+        }
+        self.Table().Remove(node)
+        self.updateStatus()
+        self.invalidateQuota()
+        .Ok(true)
+    }
+
+    fn demandEmpty(self, node Node) Result<bool, FsFault> {
+        const listed = self.EnsureListing(node, true) else fault { return .Err(fault) }
+        discard listed
+        if self.Table().Children(node.Ino()).Size() > 0 return .Err(FsError(codeNotEmpty()))
+        .Ok(true)
+    }
+
+    fn rmdir(self, request Request) Result<bool, FsFault> {
+        const folder = self.demandFolder(request.Parent()) else fault { return .Err(fault) }
+        const listed = self.EnsureListing(folder, false) else fault { return .Err(fault) }
+        discard listed
+        const node = self.Table().Child(folder.Ino(), request.Name())
+        if node.IsNull() return .Err(FsError(codeNoEntry()))
+        if !node.IsDir() return .Err(FsError(codeNotFolder()))
+        const empty = self.demandEmpty(node) else fault { return .Err(fault) }
+        discard empty
+        const removed = self.removeNode(node) else fault { return .Err(fault) }
+        discard removed
+        request.ReplyErr(0)
+        .Ok(true)
+    }
+
+    fn isInside(self, folder Node, node Node) bool {
+        var current = folder.Clone()
+        var guard = 0
+        while !current.IsNull() && guard < 4096 {
+            guard += 1
+            if current.Same(node) return true
+            if current.Ino() == NodeTableRoot() return false
+            current = self.Table().Get(current.Parent())
+        }
+        false
+    }
+
+    fn rename(self, request Request) Result<bool, FsFault> {
+        if (request.Flags() & 2) != 0 return .Err(FsError(codeInvalid()))
+        const folder = self.demandFolder(request.Parent()) else fault { return .Err(fault) }
+        const target = self.demandFolder(request.NewParent()) else fault { return .Err(fault) }
+        const name = request.Name()
+        const newName = request.NewName()
+        const moving = folder.Ino() != target.Ino()
+        const listed = self.EnsureListing(folder, false) else fault { return .Err(fault) }
+        discard listed
+        if moving {
+            const other = self.EnsureListing(target, false) else fault { return .Err(fault) }
+            discard other
+        }
+        const node = self.Table().Child(folder.Ino(), name)
+        if node.IsNull() return .Err(FsError(codeNoEntry()))
+        if !moving && name == newName {
+            request.ReplyErr(0)
+            return .Ok(true)
+        }
+        if node.IsDir() && moving && self.isInside(target, node) return .Err(FsError(codeInvalid()))
+        if NamesIsReserved(newName, target.Ino() == NodeTableRoot()) return .Err(FsError(codeNotPermitted()))
+        const targetId = idOf(target.Entry())
+        if moving && targetId == "" return .Err(FsError(codeInputOutput()))
+        const taken = self.Table().Child(target.Ino(), newName)
+        if !taken.IsNull() && !taken.Same(node) {
+            const cleared = self.clearTarget(request, node, taken) else fault { return .Err(fault) }
+            discard cleared
+        }
+        node.WaitIdle()
+        const entry = node.Entry() else {
+            self.Table().Rename(node, target.Ino(), newName)
+            self.Cache().SetDirty(node.CacheKey(), true, targetId, newName)
+            request.ReplyErr(0)
+            if node.Dirty() && node.OpenWriters() == 0 { self.scheduleUpload(node) }
+            return .Ok(true)
+        }
+        const moved = self.renameRemote(node, entry, moving, targetId, newName) else fault { return .Err(fault) }
+        self.markOnline()
+        var updated = withParent(NamesApplyExport(moved), targetId)
+        if updated.Id != entry.Id { self.rekeyRenamed(node, entry.Id, updated.Id) }
+        if node.Dirty() {
+            updated.Size = entry.Size
+        } else {
+            const record = self.Cache().Lookup(node.CacheKey())
+            if !record.IsNull() && record.Complete() { record.SetVersion(versionOf(updated)) }
+        }
+        node.SetEntry(.Some(updated))
+        self.Table().Rename(node, target.Ino(), newName)
+        request.ReplyErr(0)
+        .Ok(true)
+    }
+
+    fn clearTarget(self, request Request, node Node, taken Node) Result<bool, FsFault> {
+        if (request.Flags() & 1) != 0 return .Err(FsError(codeExists()))
+        if taken.IsDir() != node.IsDir() return .Err(FsError(codeNotFolder() if node.IsDir() else codeIsFolder()))
+        if taken.IsDir() {
+            const empty = self.demandEmpty(taken) else fault { return .Err(fault) }
+            discard empty
+        }
+        self.removeNode(taken)
+    }
+
+    fn renameRemote(self, node Node, entry services.CloudEntry, moving bool, targetId String, newName String) Result<services.CloudEntry, FsFault> {
+        const remoteName = NamesRemoteName(newName, node.Entry())
+        const renamed = remoteName != NamesRemoteName(node.Name(), node.Entry())
+        const label = strings.Copy(remoteName) if renamed || !moving else ""
+        const held = entry.Clone()
+        const parent = strings.Copy(targetId)
+        const answer = onDrive<Result<services.CloudEntry, services.CloudError>>(
+            self,
+            fn(&drive services.CloudDrive) Result<services.CloudEntry, services.CloudError> capture($held, $parent, $label, moving) {
+                if moving return drive.Move(held, parent, label)
+                drive.Rename(held, label)
+            }
+        )
+        cloudResult<services.CloudEntry>($answer)
+    }
+
+    fn rekeyRenamed(self, node Node, oldId String, newId String) void {
+        const cache = self.Cache()
+        const from = cells.Length(oldId)
+        if node.IsDir() && keepsPaths(self.Account()) {
+            for below in self.Table().Descendants(node).Items() {
+                match below.Entry() {
+                    Some(held): {
+                        if strings.StartsWith(held.Id, oldId) {
+                            var changed = held.Clone()
+                            changed.Id = newId + cells.Substring(held.Id, from, -1)
+                            below.SetEntry(.Some(changed))
+                        }
+                    }
+                    None: {}
+                }
+                if strings.StartsWith(below.CacheKey(), oldId) { below.SetCacheKey(newId + cells.Substring(below.CacheKey(), from, -1)) }
+            }
+            cache.RekeyPrefix(oldId, newId)
+        } else {
+            cache.Rekey(node.CacheKey(), newId)
+        }
+        node.SetCacheKey(newId)
+    }
+
+    fn statfs(self, request Request) Result<bool, FsFault> {
+        const total = self.QuotaTotal()
+        if total > 0 {
+            const unused = values.MaxLong(total - values.MaxLong(self.QuotaUsed(), 0), 0)
+            request.ReplyStatfs(values.UlongOfI64(total), values.UlongOfI64(unused))
+        } else {
+            request.ReplyStatfs(1099511627776, 1099511627776)
+        }
+        const at = cells.Read(self.cell, fn(data driveFsData) i64 { data.quotaAt })
+        if at < 0 || values.MonotonicMicros() - at > 300000000 { self.RefreshQuota() }
+        .Ok(true)
+    }
+
+    fn xattrValue(self, node Node, name String) Option<String> {
+        const cache = self.Cache()
+        if name == XattrOffline() return .Some("1" if cache.IsPinned(node.CacheKey()) else "0")
+        if name == XattrAccount() return .Some(self.Account().Id())
+        if name == XattrEntry() {
+            const entry = node.Entry() else { return .None }
+            return .Some(strings.Copy(entry.Id))
+        }
+        if name != XattrState() return .None
+        if node.IsDir() return .Some("folder")
+        if node.Dirty() || node.Uploading() return .Some("pending")
+        .Some("cached" if cache.HasContent(node.CacheKey()) else "online")
+    }
+
+    fn replyValue(self, request Request, value String) Result<bool, FsFault> {
+        const size = values.UlongOfI64(i64.From(cells.Length(value)))
+        if request.Size() == 0 {
+            request.ReplyXattrSize(size)
+            return .Ok(true)
+        }
+        if request.Size() < size return .Err(FsError(codeRange()))
+        request.ReplyText(value)
+        .Ok(true)
+    }
+
+    fn getxattr(self, request Request) Result<bool, FsFault> {
+        const node = self.demand(request.Ino()) else fault { return .Err(fault) }
+        const value = self.xattrValue(node, request.Name()) else { return .Err(FsError(codeNoData())) }
+        self.replyValue(request, value)
+    }
+
+    fn listxattr(self, request Request) Result<bool, FsFault> {
+        const node = self.demand(request.Ino()) else fault { return .Err(fault) }
+        discard node
+        self.replyValue(request, "")
+    }
+
+    fn setxattr(self, request Request) Result<bool, FsFault> {
+        const node = self.demand(request.Ino()) else fault { return .Err(fault) }
+        if request.Name() != XattrOffline() return .Err(FsError(codeNotSupported()))
+        const value = cells.Strip(request.DataText())
+        self.KeepOfflineSoon(node, value == "1" || value == "true")
+        request.ReplyErr(0)
+        .Ok(true)
+    }
+
+    fn removexattr(self, request Request) Result<bool, FsFault> {
+        const node = self.demand(request.Ino()) else fault { return .Err(fault) }
+        if request.Name() != XattrOffline() return .Err(FsError(codeNoData()))
+        self.KeepOfflineSoon(node, false)
+        request.ReplyErr(0)
+        .Ok(true)
+    }
+
+    /// Finds the node of a path inside the drive, reading the folders on the way.
+    fn ResolvePath(self, relative String) Result<Node, FsFault> {
+        var node = self.Table().RootValue()
+        for part in cells.Split(relative, "/", 0).Items() {
+            if part == "" || part == "." continue
+            const listed = self.EnsureListing(node, false) else fault { return .Err(fault) }
+            discard listed
+            const child = self.Table().Child(node.Ino(), part)
+            if child.IsNull() return .Ok(NoNode())
+            node = child
+        }
+        .Ok(node)
+    }
+
+    /// Keeps a file, or everything in a folder, on this computer.
+    fn SetKeepOffline(self, node Node, keep bool) void {
+        if node.CacheKey() == "" return
+        self.Cache().SetPinned(node.CacheKey(), keep)
+        if !node.IsDir() {
+            if keep { self.fetchInBackground(node) }
+            return
+        }
+        const listed = self.EnsureListing(node, false) else fault {
+            discard fault
+            return
+        }
+        discard listed
+        for child in self.Table().Children(node.Ino()).Items() { self.SetKeepOffline(child, keep) }
+    }
+
+    /// Starts keeping a file or folder on this computer without waiting for it.
+    fn KeepOfflineSoon(self, node Node, keep bool) void {
+        const owner = self.Clone()
+        const wanted = node.Clone()
+        fibers.Start(fn() void capture($owner, $wanted, keep) { owner.SetKeepOffline(wanted, keep) })
+    }
+
+    fn scheduleUpload(self, node Node) void {
+        if node.Uploading() {
+            node.SetReupload(true)
+            return
+        }
+        const owner = self.Clone()
+        const wanted = node.Clone()
+        fibers.Start(fn() void capture($owner, $wanted) { discard owner.uploadNode(wanted, false) })
+    }
+
+    fn sendFile(self, entry Option<services.CloudEntry>, parent String, name String, path String, progress sinty.WorkerProgress) Result<services.CloudEntry, FsFault> {
+        const reporter = progress.Clone()
+        const token = self.token()
+        const held = copyEntry(entry)
+        const folder = strings.Copy(parent)
+        const label = strings.Copy(name)
+        const source = strings.Copy(path)
+        const answer = onDrive<Result<services.CloudEntry, services.CloudError>>(
+            self,
+            fn(&drive services.CloudDrive) Result<services.CloudEntry, services.CloudError> capture($held, $folder, $label, $source, $token, $reporter) {
+                match held {
+                    Some(known): {
+                        drive.Replace(known, source, token, fn(done i64, total i64) void capture(reporter) { reporter.Report(done, total) })
+                    }
+                    None: {
+                        drive.Upload(folder, label, source, token, fn(done i64, total i64) void capture(reporter) { reporter.Report(done, total) })
+                    }
+                }
+            }
+        )
+        cloudResult<services.CloudEntry>($answer)
+    }
+
+    fn uploadNode(self, node Node, now bool) bool {
+        if node.Deleted() || !node.Dirty() return true
+        if node.OpenWriters() > 0 && !now return false
+        const parent = self.Table().Get(node.Parent())
+        const parentId = "" if parent.IsNull() else idOf(parent.Entry())
+        if parentId == "" return false
+        const cache = self.Cache()
+        node.SetUploading(true)
+        node.SetReupload(false)
+        self.addTransfers(1)
+        self.updateStatus()
+        const measured = self.beginMeter(-1)
+        const progress = self.progressOf(measured)
+        const answer = self.sendFile(node.Entry(), parentId, NamesRemoteName(node.Name(), node.Entry()), cache.FilePath(node.CacheKey()), progress)
+        progress.Close()
+        const ok = answer.IsOk()
+        match answer {
+            Ok(uploaded): {
+                self.uploaded(node, withParent(uploaded, parentId))
+                self.markOnline()
+                self.invalidateQuota()
+            }
+            Err(fault): {
+                self.uploadFailed(node, fault)
+            }
+        }
+        self.endMeter(measured)
+        node.SetUploading(false)
+        self.addTransfers(-1)
+        node.Gate().Open()
+        self.updateStatus()
+        if node.Reupload() && node.Dirty() && !node.Deleted() && (ok || self.Online()) { self.scheduleUpload(node) }
+        if ok { self.evict() }
+        ok
+    }
+
+    fn uploaded(self, node Node, entry services.CloudEntry) void {
+        const cache = self.Cache()
+        if node.Deleted() {
+            if entry.Id != "" { discard self.deleteRemote(entry) }
+            return
+        }
+        if entry.Id != node.CacheKey() { cache.Rekey(node.CacheKey(), entry.Id) }
+        node.SetCacheKey(entry.Id)
+        node.SetEntry(.Some(entry.Clone()))
+        const size = localSize(cache.FilePath(node.CacheKey()))
+        cache.Commit(node.CacheKey(), versionOf(entry), size if size >= 0 else entry.Size)
+        if !node.Reupload() {
+            node.SetDirty(false)
+            cache.SetDirty(node.CacheKey(), false, "", "")
+        }
+        discard self.retry().Remove(node)
+    }
+
+    fn uploadFailed(self, node Node, fault FsFault) void {
+        const known = idOf(node.Entry()) != ""
+        if fault.Network { self.markOffline() }
+        if fault.Missing && known {
+            node.SetEntry(.None)
+            node.SetReupload(true)
+        }
+        if !fault.Network && !(fault.Missing && known) {
+            values.Warn(self.Account().Id() + ": upload of " + self.Table().PathOf(node) + " failed: " + fault.Message)
+        }
+        if !node.Deleted() && !self.retry().Contains(node) { self.retry().Add(node.Clone()) }
+        self.scheduleRetry()
+    }
+
+    fn scheduleRetry(self) void {
+        if self.stopped() || cells.Read(self.cell, fn(data driveFsData) bool { data.retrySource != 0 }) return
+        const owner = self.Clone()
+        const source = sit.AddTimeoutSeconds(0, 15, fn() bool capture($owner) {
+            owner.cell.Edit(fn(&data driveFsData) void { data.retrySource = 0 })
+            owner.retryNow()
+            false
+        })
+        self.cell.Edit(fn(&data driveFsData) void capture(source) { data.retrySource = source })
+    }
+
+    fn retryNow(self) void {
+        const pending = self.retry().Copy()
+        self.retry().Clear()
+        for node in pending.Items() {
+            if node.Deleted() || !node.Dirty() || node.Uploading() || node.OpenWriters() > 0 continue
+            self.scheduleUpload(node)
+        }
+        if self.resuming() || self.Cache().DirtyRecords().Size() <= pending.Size() return
+        const owner = self.Clone()
+        fibers.Start(fn() void capture($owner) { owner.resumeDirty() })
+    }
+
+    fn resumeDirty(self) void {
+        if self.resuming() return
+        self.setResuming(true)
+        for record in self.Cache().DirtyRecords().Items() {
+            if self.isAttached(record.Key()) continue
+            if !self.resumeRecord(record) break
+        }
+        self.setResuming(false)
+        self.updateStatus()
+    }
+
+    /// Uploads one change that was saved before the last stop, or tells that the server cannot be reached.
+    fn resumeRecord(self, record CacheRecord) bool {
+        const cache = self.Cache()
+        const key = record.Key()
+        const path = cache.FilePath(key)
+        const fresh = strings.StartsWith(key, "pending:")
+        if !values.IsRegularFile(path) || (fresh && (record.RemoteParent() == "" || record.RemoteName() == "")) {
+            cache.SetDirty(key, false, "", "")
+            return true
+        }
+        const sent = self.sendRecord(record, fresh, path) else fault {
+            if !fault.Network {
+                values.Warn(self.Account().Id() + ": could not upload a saved change: " + fault.Message)
+                return true
+            }
+            self.markOffline()
+            self.scheduleRetry()
+            return false
+        }
+        cache.Rekey(key, sent.Id)
+        cache.Commit(sent.Id, versionOf(sent), localSize(cache.FilePath(sent.Id)))
+        cache.SetDirty(sent.Id, false, "", "")
+        self.markOnline()
+        gio.Message("singularity-cloud-mount", self.Account().Id() + ": uploaded a change saved before the last stop")
+        true
+    }
+
+    fn sendRecord(self, record CacheRecord, fresh bool, path String) Result<services.CloudEntry, FsFault> {
+        const progress = sinty.NewWorkerProgress(fn(done i64, total i64) void {
+            discard done
+            discard total
+        })
+        var known Option<services.CloudEntry> = .None
+        if !fresh {
+            const id = record.Key()
+            const token = self.token()
+            const answer = onDrive<Result<services.CloudEntry, services.CloudError>>(
+                self,
+                fn(&drive services.CloudDrive) Result<services.CloudEntry, services.CloudError> capture($id, $token) { drive.Stat(id, token) }
+            )
+            const current = cloudResult<services.CloudEntry>($answer) else fault {
+                progress.Close()
+                return .Err(fault)
+            }
+            known = .Some(current)
+        }
+        const sent = self.sendFile(known, record.RemoteParent(), record.RemoteName(), path, progress)
+        progress.Close()
+        sent
+    }
+
+    fn isAttached(self, key String) bool {
+        for node in self.retry().Items() {
+            if node.CacheKey() == key return true
+        }
+        const table = self.Table()
+        for node in table.Descendants(table.RootValue()).Items() {
+            if node.CacheKey() == key return true
+        }
+        false
+    }
+
+    fn invalidateQuota(self) void { self.cell.Edit(fn(&data driveFsData) void { data.quotaAt = -1 }) }
+
+    /// Reads how full the drive is.
+    fn RefreshQuota(self) void {
+        const running = self.cell.Edit(fn(&data driveFsData) bool {
+            const before = data.quotaRunning
+            data.quotaRunning = true
+            before
+        })
+        if running return
+        const owner = self.Clone()
+        fibers.Start(fn() void capture($owner) { owner.readQuota() })
+    }
+
+    fn readQuota(self) void {
+        const answer = onDrive<Result<Option<services.CloudQuota>, services.CloudError>>(
+            self,
+            fn(&drive services.CloudDrive) Result<Option<services.CloudQuota>, services.CloudError> { drive.Quota() }
+        )
+        const at = values.MonotonicMicros()
+        self.cell.Edit(fn(&data driveFsData) void capture(at) {
+            data.quotaAt = at
+            data.quotaRunning = false
+        })
+        const found = answer else problem {
+            if problem.Kind == .Network { self.markOffline() }
+            return
+        }
+        match found {
+            Some(quota): {
+                self.cell.Edit(fn(&data driveFsData) void capture(quota) {
+                    data.quotaUsed = quota.Used
+                    data.quotaTotal = quota.Total
+                })
+            }
+            None: {}
+        }
+        self.markOnline()
+        self.stateChanged()
+    }
+}
+
+fn copyAction(step Option<sinty.Action>) Option<sinty.Action> {
+    sinty.CloneOption<sinty.Action>(step, fn(value sinty.Action) sinty.Action { value.Clone() })
+}
+
+fn idOf(entry Option<services.CloudEntry>) String {
+    match entry {
+        Some(held): strings.Copy(held.Id)
+        None: ""
+    }
+}
+
+fn modifiedOf(entry Option<services.CloudEntry>) i64 {
+    match entry {
+        Some(held): held.Modified
+        None: 0
+    }
+}
+
+fn withParent(entry services.CloudEntry, parent String) services.CloudEntry {
+    var changed = entry.Clone()
+    if changed.ParentId == "" { changed.ParentId = strings.Copy(parent) }
+    changed
+}
+
+/// The text that tells one version of a file from another.
+fn versionOf(entry services.CloudEntry) String {
+    if entry.Etag != "" return strings.Copy(entry.Etag)
+    const stamp = "" if entry.Modified == 0 else format.I64(entry.Modified)
+    stamp + ":" + format.I64(entry.Size)
+}
+
+fn localCopy(path String) Result<String, FsFault> {
+    if values.IsRegularFile(path) return .Ok(strings.Copy(path))
+    .Err(FsError(codeNoEntry()))
+}
+
+/// The size of a local file, or -1 when there is none.
+fn localSize(path String) i64 {
+    const facts = gio.Stat(path) else code {
+        discard code
+        return -1
+    }
+    values.LongOfU64(facts.Size)
+}
+
+fn errnoOf(failed i64) i32 {
+    const code = i32.From(0 - failed) else { return codeInputOutput() }
+    code
+}
+
+/// Tells whether the identifiers of the entries are paths, as on a WebDAV server.
+fn keepsPaths(account sinty.Account) bool { filesApi(account) == "webdav" }
+
+/// The web interface behind the files of an account, or an empty text when it keeps none.
+fn filesApi(account sinty.Account) String {
+    const api = match account.GetEndpoint("files-api") {
+        Some(given): strings.Copy(given)
+        None: ""
+    }
+    if api != "" return api
+    match account.GetEndpoint("webdav") {
+        Some(_): "webdav"
+        None: ""
+    }
+}
+
+/// Makes the file system of an account; it is mounted by Start.
+fn NewDriveFs(account sinty.Account, drive services.CloudDrive, mountpoint String, cacheRoot String, config MountConfig) DriveFs {
+    const root = services.CloudEntry {
+        Id = drive.RootId()
+        ParentId = ""
+        Name = account.DisplayName()
+        IsFolder = true
+        Size = -1
+        Modified = 0
+        ContentType = ""
+        Etag = ""
+        ExportType = ""
+    }
+    const table = NewNodeTable(root)
+    table.RootValue().SetCacheKey(drive.RootId())
+    table.RootValue().SetLocalMtime(values.RealMicros() / 1000000)
+    DriveFs {
+        cell = cells.NewCell<driveFsData>(driveFsData {
+            account = account.Clone()
+            drive = drive.Clone()
+            mountpoint = strings.Copy(mountpoint)
+            config = config.Clone()
+            cache = NewContentCache(cacheRoot, config.CacheLimit)
+            table = table
+            online = true
+            status = "online"
+            pendingUploads = 0
+            transferred = 0
+            transferSize = 0
+            quotaUsed = -1
+            quotaTotal = -1
+            session = .None
+            files = cells.TextMap<openFile>(fn(value openFile) openFile { value.Clone() })
+            folders = cells.TextMap<cells.List<listedName>>(fn(value cells.List<listedName>) cells.List<listedName> { value.Clone() })
+            downloads = cells.TextMap<Gate>(fn(value Gate) Gate { value.Clone() })
+            retry = cells.Handles<Node>()
+            nextHandle = 1
+            transfers = 0
+            meters = cells.Handles<meter>()
+            meterSource = 0
+            retrySource = 0
+            quotaAt = -1
+            quotaRunning = false
+            resuming = false
+            stopped = false
+            stop = concurrent.NewCancellationSource()
+            changed = .None
+            closed = .None
+        })
+    }
+}

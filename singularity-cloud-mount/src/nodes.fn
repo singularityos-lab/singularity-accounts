@@ -1,0 +1,394 @@
+package main
+
+import sinty
+import sinty.cells
+import sinty.fibers
+import sinty.services
+import sinty.values
+import std.format
+import std.text as strings
+
+/// Lets work wait until something is over.
+struct Gate implements cells.Handle<Gate> {
+    cell cells.Cell<gateData>
+
+    fn Clone(self) Gate { Gate { cell = self.cell.Clone() } }
+
+    fn Same(self, other Gate) bool { self.cell.Same(other.cell) }
+
+    fn IsNull(self) bool { self.cell.IsNull() }
+
+    fn Id(self) u64 { self.cell.Id() }
+
+    /// Pauses the running work until the gate opens.
+    fn Wait(self) void {
+        const waiting = fibers.Current()
+        self.waiters().Add(sinty.NewAction(fn() void capture($waiting) { waiting.Resume() }))
+        fibers.Pause()
+    }
+
+    /// Lets everything that waits go on.
+    fn Open(self) void {
+        const ready = self.waiters()
+        self.cell.Edit(fn(&data gateData) void { data.waiters = actionList() })
+        for waiter in ready.Items() { waiter.Call() }
+    }
+
+    fn waiters(self) cells.List<sinty.Action> { cells.Read(self.cell, fn(data gateData) cells.List<sinty.Action> { data.waiters.Clone() }) }
+}
+
+struct gateData {
+    waiters cells.List<sinty.Action>
+}
+
+fn actionList() cells.List<sinty.Action> {
+    cells.NewList<sinty.Action>(fn(value sinty.Action) sinty.Action { value.Clone() }, fn(left sinty.Action, right sinty.Action) bool { false })
+}
+
+fn NewGate() Gate { Gate { cell = cells.NewCell<gateData>(gateData { waiters = actionList() }) } }
+
+struct nodeData {
+    dirty bool
+    uploading bool
+    reupload bool
+    deleted bool
+    openCount i32
+    openWriters i32
+    listedAt i64
+    listing bool
+    gate Gate
+    ino u64
+    parent u64
+    name String
+    isDir bool
+    entry Option<services.CloudEntry>
+    cacheKey String
+    localMtime i64
+}
+
+struct Node implements cells.Handle<Node> {
+    cell cells.Cell<nodeData>
+
+    fn Clone(self) Node { Node { cell = self.cell.Clone() } }
+
+    fn Same(self, other Node) bool { self.cell.Same(other.cell) }
+
+    fn IsNull(self) bool { self.cell.IsNull() }
+
+    fn Id(self) u64 { self.cell.Id() }
+
+    fn Dirty(self) bool { cells.Read(self.cell, fn(data nodeData) bool { data.dirty }) }
+
+    fn SetDirty(self, value bool) void { self.cell.Edit(fn(&data nodeData) void capture(value) { data.dirty = value }) }
+
+    fn Uploading(self) bool { cells.Read(self.cell, fn(data nodeData) bool { data.uploading }) }
+
+    fn SetUploading(self, value bool) void { self.cell.Edit(fn(&data nodeData) void capture(value) { data.uploading = value }) }
+
+    fn Reupload(self) bool { cells.Read(self.cell, fn(data nodeData) bool { data.reupload }) }
+
+    fn SetReupload(self, value bool) void { self.cell.Edit(fn(&data nodeData) void capture(value) { data.reupload = value }) }
+
+    fn Deleted(self) bool { cells.Read(self.cell, fn(data nodeData) bool { data.deleted }) }
+
+    fn SetDeleted(self, value bool) void { self.cell.Edit(fn(&data nodeData) void capture(value) { data.deleted = value }) }
+
+    fn OpenCount(self) i32 { cells.Read(self.cell, fn(data nodeData) i32 { data.openCount }) }
+
+    fn SetOpenCount(self, value i32) void { self.cell.Edit(fn(&data nodeData) void capture(value) { data.openCount = value }) }
+
+    fn OpenWriters(self) i32 { cells.Read(self.cell, fn(data nodeData) i32 { data.openWriters }) }
+
+    fn SetOpenWriters(self, value i32) void { self.cell.Edit(fn(&data nodeData) void capture(value) { data.openWriters = value }) }
+
+    fn ListedAt(self) i64 { cells.Read(self.cell, fn(data nodeData) i64 { data.listedAt }) }
+
+    fn SetListedAt(self, value i64) void { self.cell.Edit(fn(&data nodeData) void capture(value) { data.listedAt = value }) }
+
+    fn Listing(self) bool { cells.Read(self.cell, fn(data nodeData) bool { data.listing }) }
+
+    fn SetListing(self, value bool) void { self.cell.Edit(fn(&data nodeData) void capture(value) { data.listing = value }) }
+
+    fn Gate(self) Gate { cells.Read(self.cell, fn(data nodeData) Gate { data.gate.Clone() }) }
+
+    fn SetGate(self, value Gate) void { self.cell.Edit(fn(&data nodeData) void capture(value) { data.gate = value.Clone() }) }
+
+    fn Ino(self) u64 { cells.Read(self.cell, fn(data nodeData) u64 { data.ino }) }
+
+    fn SetIno(self, value u64) void { self.cell.Edit(fn(&data nodeData) void capture(value) { data.ino = value }) }
+
+    fn Parent(self) u64 { cells.Read(self.cell, fn(data nodeData) u64 { data.parent }) }
+
+    fn SetParent(self, value u64) void { self.cell.Edit(fn(&data nodeData) void capture(value) { data.parent = value }) }
+
+    fn Name(self) String { cells.Read(self.cell, fn(data nodeData) String { strings.Copy(data.name) }) }
+
+    fn SetName(self, value String) void { self.cell.Edit(fn(&data nodeData) void capture(value) { data.name = strings.Copy(value) }) }
+
+    fn IsDir(self) bool { cells.Read(self.cell, fn(data nodeData) bool { data.isDir }) }
+
+    fn SetIsDir(self, value bool) void { self.cell.Edit(fn(&data nodeData) void capture(value) { data.isDir = value }) }
+
+    fn Entry(self) Option<services.CloudEntry> { cells.Read(self.cell, fn(data nodeData) Option<services.CloudEntry> { copyEntry(data.entry) }) }
+
+    fn SetEntry(self, value Option<services.CloudEntry>) void { self.cell.Edit(fn(&data nodeData) void capture(value) { data.entry = copyEntry(value) }) }
+
+    fn CacheKey(self) String { cells.Read(self.cell, fn(data nodeData) String { strings.Copy(data.cacheKey) }) }
+
+    fn SetCacheKey(self, value String) void { self.cell.Edit(fn(&data nodeData) void capture(value) { data.cacheKey = strings.Copy(value) }) }
+
+    fn LocalMtime(self) i64 { cells.Read(self.cell, fn(data nodeData) i64 { data.localMtime }) }
+
+    fn SetLocalMtime(self, value i64) void { self.cell.Edit(fn(&data nodeData) void capture(value) { data.localMtime = value }) }
+
+    fn IsExport(self) bool {
+        match self.Entry() {
+            Some(entry): entry.ExportType != ""
+            None: false
+        }
+    }
+
+    fn KeepsLocalState(self) bool {
+        return self.Entry().IsNone() || self.Dirty() || self.Uploading() || self.OpenCount() > 0
+    }
+
+    fn WaitIdle(self) void {
+        while self.Uploading() || self.Listing() {
+            self.Gate().Wait()
+        }
+    }
+}
+
+fn NoNode() Node { Node { cell = cells.NullCell<nodeData>() } }
+
+fn nodeFields() nodeData {
+
+    nodeData {
+        dirty = false
+        uploading = false
+        reupload = false
+        deleted = false
+        openCount = 0
+        openWriters = 0
+        listedAt = -1
+        listing = false
+        gate = NewGate()
+        ino = 0
+        parent = 0
+        name = ""
+        isDir = false
+        entry = .None
+        cacheKey = ""
+        localMtime = 0
+    }
+}
+
+fn freshNode() Node {
+
+    Node { cell = cells.NewCell(nodeFields()) }
+}
+
+fn NewNode(ino u64, parent u64, name String, isDir bool, entry Option<services.CloudEntry>) Node {
+    const made = freshNode()
+    made.SetIno(ino)
+    made.SetIsDir(isDir)
+    made.SetParent(parent)
+    made.SetName(strings.Copy(name))
+    made.SetEntry(entry)
+    made
+}
+
+struct nodeTableData {
+    byIno cells.Map<String, Node>
+    byName cells.Map<String, Node>
+    childrenOf cells.Map<String, cells.Set<String>>
+    nextIno u64
+    root Node
+}
+
+struct NodeTable implements cells.Handle<NodeTable> {
+    cell cells.Cell<nodeTableData>
+
+    fn Clone(self) NodeTable { NodeTable { cell = self.cell.Clone() } }
+
+    fn Same(self, other NodeTable) bool { self.cell.Same(other.cell) }
+
+    fn IsNull(self) bool { self.cell.IsNull() }
+
+    fn Id(self) u64 { self.cell.Id() }
+
+    fn ByIno(self) cells.Map<String, Node> { cells.Read(self.cell, fn(data nodeTableData) cells.Map<String, Node> { data.byIno.Clone() }) }
+
+    fn SetByIno(self, value cells.Map<String, Node>) void { self.cell.Edit(fn(&data nodeTableData) void capture(value) { data.byIno = value.Clone() }) }
+
+    fn ByName(self) cells.Map<String, Node> { cells.Read(self.cell, fn(data nodeTableData) cells.Map<String, Node> { data.byName.Clone() }) }
+
+    fn SetByName(self, value cells.Map<String, Node>) void { self.cell.Edit(fn(&data nodeTableData) void capture(value) { data.byName = value.Clone() }) }
+
+    fn ChildrenOf(self) cells.Map<String, cells.Set<String>> { cells.Read(self.cell, fn(data nodeTableData) cells.Map<String, cells.Set<String>> { data.childrenOf.Clone() }) }
+
+    fn SetChildrenOf(self, value cells.Map<String, cells.Set<String>>) void { self.cell.Edit(fn(&data nodeTableData) void capture(value) { data.childrenOf = value.Clone() }) }
+
+    fn NextIno(self) u64 { cells.Read(self.cell, fn(data nodeTableData) u64 { data.nextIno }) }
+
+    fn SetNextIno(self, value u64) void { self.cell.Edit(fn(&data nodeTableData) void capture(value) { data.nextIno = value }) }
+
+    fn RootValue(self) Node { cells.Read(self.cell, fn(data nodeTableData) Node { data.root.Clone() }) }
+
+    fn SetRootValue(self, value Node) void { self.cell.Edit(fn(&data nodeTableData) void capture(value) { data.root = value.Clone() }) }
+
+    fn Size(self) i32 {
+        return self.ByIno().Size()
+    }
+
+    fn Get(self, ino u64) Node {
+        return values.ValueOr<Node>(self.ByIno().Get(NodeTableKey(ino)), NoNode())
+    }
+
+    fn Child(self, parent u64, name String) Node {
+        return values.ValueOr<Node>(self.ByName().Get(NodeTableChildKey(parent, name)), NoNode())
+    }
+
+    fn Children(self, parent u64) cells.List<Node> {
+        const result = cells.Handles<Node>()
+        const names = values.ValueOr<cells.Set<String>>(self.ChildrenOf().Get(NodeTableKey(parent)), cells.NullSet<String>())
+        if names.IsNull() return result
+        for n in names.Keys().Items() {
+            const node = values.ValueOr<Node>(self.ByName().Get(NodeTableChildKey(parent, n)), NoNode())
+            if !node.IsNull() {
+                result.Add(node.Clone())
+            }
+        }
+        return result
+    }
+
+    fn Add(self, parent u64, name String, isDir bool, entry Option<services.CloudEntry>) Node {
+        const existing = self.Child(parent, name)
+        if !existing.IsNull() {
+            self.Remove(existing)
+        }
+        const before = self.NextIno()
+        self.SetNextIno(values.AddU64(self.NextIno(), 1))
+        const node = NewNode(before, parent, name, isDir, entry)
+        self.ByIno().Set(NodeTableKey(node.Ino()), node.Clone())
+        self.Link(node)
+        return node
+    }
+
+    fn Link(self, node Node) void {
+        self.ByName().Set(NodeTableChildKey(node.Parent(), node.Name()), node.Clone())
+        var set = values.ValueOr<cells.Set<String>>(self.ChildrenOf().Get(NodeTableKey(node.Parent())), cells.NullSet<String>())
+        if set.IsNull() {
+            set = cells.TextSet().Ordered(cells.CompareTexts)
+            self.ChildrenOf().Set(NodeTableKey(node.Parent()), set.Clone())
+        }
+        discard set.Add(node.Name())
+    }
+
+    fn Unlink(self, node Node) void {
+        discard self.ByName().Unset(NodeTableChildKey(node.Parent(), node.Name()))
+        const set = values.ValueOr<cells.Set<String>>(self.ChildrenOf().Get(NodeTableKey(node.Parent())), cells.NullSet<String>())
+        if !set.IsNull() {
+            discard set.Remove(node.Name())
+        }
+    }
+
+    fn Rename(self, node Node, newParent u64, newName String) void {
+        if node.Ino() == NodeTableRoot() return
+        const target = self.Child(newParent, newName)
+        if !target.IsNull() && !target.Same(node) {
+            self.Remove(target)
+        }
+        self.Unlink(node)
+        node.SetParent(newParent)
+        node.SetName(strings.Copy(newName))
+        self.Link(node)
+    }
+
+    fn Remove(self, node Node) void {
+        if node.Ino() == NodeTableRoot() return
+        for c in self.Children(node.Ino()).Items() {
+            self.Remove(c)
+        }
+        self.Unlink(node)
+        discard self.ChildrenOf().Unset(NodeTableKey(node.Ino()))
+        discard self.ByIno().Unset(NodeTableKey(node.Ino()))
+        node.SetDeleted(true)
+    }
+
+    fn PathOf(self, node Node) String {
+        const parts = cells.Texts()
+        var n = node.Clone()
+        var guard = 0
+        while true {
+            var holds = !n.IsNull() && n.Ino() != NodeTableRoot()
+            if holds {
+                const before = guard
+                guard += 1
+                holds = before < 4096
+            }
+            if !holds break
+            parts.Insert(0, n.Name())
+            n = self.Get(n.Parent())
+        }
+        return "/" + cells.Join("/", parts.Copy())
+    }
+
+    fn Resolve(self, path String) Node {
+        var n = self.RootValue()
+        for part in cells.Split(path, "/", 0).Items() {
+            if part == "" || part == "." continue
+            if n.IsNull() || !n.IsDir() return NoNode()
+            n = self.Get(n.Parent()) if part == ".." else self.Child(n.Ino(), part)
+        }
+        return n
+    }
+
+    fn Descendants(self, node Node) cells.List<Node> {
+        const result = cells.Handles<Node>()
+        for c in self.Children(node.Ino()).Items() {
+            result.Add(c.Clone())
+            if c.IsDir() {
+                result.AddAll(self.Descendants(c))
+            }
+        }
+        return result
+    }
+}
+
+fn nodeTableFields() nodeTableData {
+
+    nodeTableData {
+        byIno = cells.TextMap<Node>(fn(value Node) Node { value.Clone() })
+        byName = cells.TextMap<Node>(fn(value Node) Node { value.Clone() })
+        childrenOf = cells.TextMap<cells.Set<String>>(fn(value cells.Set<String>) cells.Set<String> { value.Clone() })
+        nextIno = 2
+        root = NoNode()
+    }
+}
+
+fn freshNodeTable() NodeTable {
+
+    NodeTable { cell = cells.NewCell(nodeTableFields()) }
+}
+
+fn NewNodeTable(rootEntry services.CloudEntry) NodeTable {
+    const made = freshNodeTable()
+    made.SetRootValue(NewNode(NodeTableRoot(), NodeTableRoot(), "", true, .Some(rootEntry.Clone())))
+    made.ByIno().Set(NodeTableKey(NodeTableRoot()), made.RootValue())
+    made
+}
+
+fn NodeTableRoot() u64 { 1 }
+
+fn NodeTableKey(ino u64) String {
+    return format.U64(ino)
+}
+
+fn NodeTableChildKey(parent u64, name String) String {
+    return format.U64(parent) + "/" + name
+}
+
+fn copyEntry(entry Option<services.CloudEntry>) Option<services.CloudEntry> {
+    sinty.CloneOption<services.CloudEntry>(entry, fn(value services.CloudEntry) services.CloudEntry { value.Clone() })
+}

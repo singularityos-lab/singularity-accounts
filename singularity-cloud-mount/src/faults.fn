@@ -1,0 +1,65 @@
+package main
+
+import sinty.services
+import sit.gio as gio
+import std.text as strings
+
+/// Why an operation of the file system failed, as the kernel is told.
+struct FsFault {
+    Errno i32
+    Network bool
+    Missing bool
+    Message String
+
+    fn Clone(self) FsFault { FsFault { Errno = self.Errno Network = self.Network Missing = self.Missing Message = strings.Copy(self.Message) } }
+}
+
+fn codeNotPermitted() i32 { 1 }
+
+fn codeNoEntry() i32 { 2 }
+
+fn codeInterrupted() i32 { 4 }
+
+fn codeInputOutput() i32 { 5 }
+
+fn codeBadDescriptor() i32 { 9 }
+
+fn codeAccess() i32 { 13 }
+
+fn codeExists() i32 { 17 }
+
+fn codeNotFolder() i32 { 20 }
+
+fn codeIsFolder() i32 { 21 }
+
+fn codeInvalid() i32 { 22 }
+
+fn codeRange() i32 { 34 }
+
+fn codeNoSystem() i32 { 38 }
+
+fn codeNotEmpty() i32 { 39 }
+
+fn codeNoData() i32 { 61 }
+
+fn codeNotSupported() i32 { 95 }
+
+fn codeUnreachable() i32 { 101 }
+
+/// A failure with an error number of the system.
+fn FsError(code i32) FsFault { FsFault { Errno = code Network = false Missing = false Message = gio.ErrorStringForErrno(code) } }
+
+/// The failure of the file system for a failure of the drive.
+fn CloudFault(problem services.CloudError) FsFault {
+    const code = match problem.Kind {
+        NotFound: codeNoEntry()
+        Network: codeUnreachable()
+        NeedsSignIn: codeAccess()
+        NotAllowed: codeAccess()
+        Conflict: codeExists()
+        Exists: codeExists()
+        Cancelled: codeInterrupted()
+        _: codeInputOutput()
+    }
+    FsFault { Errno = code Network = problem.Kind == .Network Missing = problem.Kind == .NotFound Message = strings.Copy(problem.Message) }
+}

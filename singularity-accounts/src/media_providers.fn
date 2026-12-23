@@ -1,0 +1,166 @@
+package main
+
+import accountskit as kit
+import sinty.cells
+import sinty.i18n
+import sinty.jsondoc
+import sinty.platform
+import sinty.values
+import std.format
+import std.text as strings
+
+fn JellyfinClient() String { "Singularity" }
+
+fn SubsonicVersion() String { "1.16.1" }
+
+fn spotifyDefaultPort() u32 { 43019 }
+
+fn SpotifyCallback() String { "/callback" }
+
+fn SpotifyPort(client OAuthClient) u32 {
+    const v = client.Endpoints().Get("redirect-port")
+    var p u64 = 0
+    if !v.IsNone() && values.TryUlong(cells.OrEmpty(v), &p) && p > 0 && p < 65536 return values.UintOfU64(p)
+    spotifyDefaultPort()
+}
+
+fn SpotifyRedirect(port u32) String {
+    return "http://127.0.0.1:" + format.U32(port) + SpotifyCallback()
+}
+
+fn JellyfinAuthorization(deviceId String, token Option<String>) String {
+    var h = "MediaBrowser Client=\"" + JellyfinClient() + "\", Device=\"Singularity\", DeviceId=\"" + deviceId + "\", Version=\"1.0\""
+    if !token.IsNone() && !cells.IsText(token, "") {
+        h += ", Token=\"" + cells.OrEmpty(token) + "\""
+    }
+    return h
+}
+
+fn ParseObject(body String, what String) Result<jsondoc.Object, values.Fault> {
+    const found = parsedObject(body)
+    if found.IsNull() return .Err(kit.AccountsFault("PROTOCOL", i18n.Fill1(kit.Tr("%s sent an unexpected answer"), what)))
+    .Ok(found)
+}
+
+fn CheckJellyfin(http HttpProbe, r AccountRecord, user String, secret String) Result<bool, values.Fault> {
+    const device = cells.Substring(platform.ComputeForText(platform.ChecksumType.Sha256, r.Server() + "\n" + user), 0, 16)
+    const headers = cells.TextTable()
+    headers.Set("X-Emby-Authorization", JellyfinAuthorization(device, .None))
+    headers.Set("Accept", "application/json")
+    const b = jsondoc.NewBuilder()
+    b.BeginObject()
+    b.SetMemberName("Username")
+    b.AddStringValue(user)
+    b.SetMemberName("Pw")
+    b.AddStringValue(secret)
+    b.EndObject()
+    const g = jsondoc.NewGenerator()
+    g.SetRoot(b.GetRoot())
+    const reply = http.Request("POST", r.Server() + "/Users/AuthenticateByName", .Some(JellyfinAuthorization(device, .None)), .Some("application/json"), .Some(g.ToData()), headers) else fault { return .Err(fault) }
+    if reply.Status() == 401 || reply.Status() == 403 {
+        return .Err(kit.AccountsFault("AUTH_FAILED", kit.Tr("The server refused the user name or password")))
+    }
+    if reply.Status() == 404 {
+        return .Err(kit.AccountsFault("PROTOCOL", i18n.Fill1(kit.Tr("%s is not a Jellyfin server"), HostOf(r.Server()))))
+    }
+    if reply.Status() != 200 {
+        return .Err(kit.AccountsFault("PROTOCOL", i18n.Fill1(kit.Tr("The server answered HTTP %u"), format.U32(reply.Status()))))
+    }
+    const o = ParseObject(reply.Body(), "Jellyfin") else fault { return .Err(fault) }
+    if !o.HasMember("User") || o.GetMember("User").GetNodeType() != jsondoc.NodeType.Object {
+        return .Err(kit.AccountsFault("PROTOCOL", i18n.Fill1(kit.Tr("%s is not a Jellyfin server"), HostOf(r.Server()))))
+    }
+    const u = o.GetObjectMember("User")
+    r.Endpoints().Set("jellyfin", r.Server())
+    r.Endpoints().Set("jellyfin-user-id", OAuthConfigStr(u, "Id"))
+    r.Endpoints().Set("jellyfin-device", strings.Copy(device))
+    r.Endpoints().Set("dav-user", strings.Copy(user))
+    r.Endpoints().Set("music-api", "jellyfin")
+    r.Endpoints().Set("videos-api", "jellyfin")
+    if o.HasMember("ServerId") {
+        r.Endpoints().Set("jellyfin-server-id", OAuthConfigStr(o, "ServerId"))
+    }
+    r.SetIdentity(strings.Copy(user))
+    const shown = if OAuthConfigStr(u, "Name") != "" { OAuthConfigStr(u, "Name") } else { strings.Copy(user) }
+    r.SetDisplayName(shown + " (" + HostOf(r.Server()) + ")")
+    r.SetCapabilities(cells.TextsOf(["music", "videos"]))
+    .Ok(true)
+}
+
+fn SubsonicQuery(user String, secret String, salt String) String {
+    const token = platform.ComputeForText(platform.ChecksumType.Md5, secret + salt)
+    return "u=" + platform.UriEscape(user, "", false) + "&t=" + token + "&s=" + salt + "&v=" + SubsonicVersion() + "&c=singularity&f=json"
+}
+
+fn CheckSubsonic(http HttpProbe, r AccountRecord, user String, secret String) Result<bool, values.Fault> {
+    const salt = kit.RandomToken(8)
+    const reply = http.Request("GET", r.Server() + "/rest/ping.view?" + SubsonicQuery(user, secret, salt), .None, .None, .None, cells.NullMap<String, String>()) else fault { return .Err(fault) }
+    if reply.Status() == 404 {
+        return .Err(kit.AccountsFault("PROTOCOL", i18n.Fill1(kit.Tr("%s is not a Subsonic or Navidrome server"), HostOf(r.Server()))))
+    }
+    if reply.Status() == 401 || reply.Status() == 403 {
+        return .Err(kit.AccountsFault("AUTH_FAILED", kit.Tr("The server refused the user name or password")))
+    }
+    if reply.Status() != 200 {
+        return .Err(kit.AccountsFault("PROTOCOL", i18n.Fill1(kit.Tr("The server answered HTTP %u"), format.U32(reply.Status()))))
+    }
+    const o = ParseObject(reply.Body(), "Subsonic") else fault { return .Err(fault) }
+    if !o.HasMember("subsonic-response") {
+        return .Err(kit.AccountsFault("PROTOCOL", i18n.Fill1(kit.Tr("%s is not a Subsonic or Navidrome server"), HostOf(r.Server()))))
+    }
+    const s = o.GetObjectMember("subsonic-response")
+    if OAuthConfigStr(s, "status") != "ok" {
+        var code = ""
+        if s.HasMember("error") && s.GetMember("error").GetNodeType() == jsondoc.NodeType.Object {
+            code = OAuthConfigStr(s.GetObjectMember("error"), "code")
+        }
+        if code == "40" || code == "41" || code == "44" {
+            return .Err(kit.AccountsFault("AUTH_FAILED", kit.Tr("The server refused the user name or password")))
+        }
+        return .Err(kit.AccountsFault("PROTOCOL", i18n.Fill1(kit.Tr("The server refused the connection (error %s)"), code)))
+    }
+    r.Endpoints().Set("subsonic", r.Server())
+    r.Endpoints().Set("subsonic-type", OAuthConfigStr(s, "type"))
+    r.Endpoints().Set("dav-user", strings.Copy(user))
+    r.Endpoints().Set("music-api", "subsonic")
+    r.SetIdentity(strings.Copy(user))
+    const kind = "Navidrome" if OAuthConfigStr(s, "type") == "navidrome" else "Subsonic"
+    r.SetDisplayName(user + " (" + kind + ", " + HostOf(r.Server()) + ")")
+    r.SetCapabilities(cells.TextsOf(["music"]))
+    .Ok(true)
+}
+
+fn CheckListenbrainz(http HttpProbe, r AccountRecord, token String) Result<bool, values.Fault> {
+    const reply = http.Request("GET", r.Server() + "/1/validate-token", .Some("Token " + token), .None, .None, cells.NullMap<String, String>()) else fault { return .Err(fault) }
+    if reply.Status() == 401 {
+        return .Err(kit.AccountsFault("AUTH_FAILED", kit.Tr("ListenBrainz did not accept the token")))
+    }
+    if reply.Status() != 200 {
+        return .Err(kit.AccountsFault("PROTOCOL", i18n.Fill1(kit.Tr("The server answered HTTP %u"), format.U32(reply.Status()))))
+    }
+    const o = ParseObject(reply.Body(), "ListenBrainz") else fault { return .Err(fault) }
+    if OAuthConfigStr(o, "valid") != "true" {
+        return .Err(kit.AccountsFault("AUTH_FAILED", kit.Tr("ListenBrainz did not accept the token")))
+    }
+    const name = OAuthConfigStr(o, "user_name")
+    r.Endpoints().Set("listenbrainz", r.Server())
+    r.Endpoints().Set("music-api", "listenbrainz")
+    r.Endpoints().Set("dav-user", strings.Copy(name))
+    r.SetIdentity(strings.Copy(name))
+    r.SetDisplayName(strings.Copy(name))
+    r.SetCapabilities(cells.TextsOf(["music"]))
+    .Ok(true)
+}
+
+fn SpotifyIdentity(client OAuthClient, accessToken String, result SignInResult) Result<bool, values.Fault> {
+    const api = cells.Or(client.Endpoints().Get("spotify-api"), "https://api.spotify.com/v1/")
+    const reply = NewHttpProbe(false).Request("GET", api + "me", .Some("Bearer " + accessToken), .None, .None, cells.NullMap<String, String>()) else fault { return .Err(fault) }
+    if reply.Status() != 200 {
+        return .Err(kit.AccountsFault("PROTOCOL", i18n.Fill1(kit.Tr("Spotify did not say which account signed in (HTTP %u)"), format.U32(reply.Status()))))
+    }
+    const o = ParseObject(reply.Body(), "Spotify") else fault { return .Err(fault) }
+    result.SetIdentity(OAuthConfigStr(o, "id"))
+    result.SetDisplayName(OAuthConfigStr(o, "display_name") if OAuthConfigStr(o, "display_name") != "" else result.Identity())
+    result.SetServer(OAuthConfigStr(o, "product"))
+    .Ok(true)
+}

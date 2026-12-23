@@ -1,0 +1,69 @@
+package main
+
+import accountskit as kit
+import sinty.appcore
+import sinty.cells
+import sinty.fibers
+import sinty.platform
+import sinty.values
+import std.format
+
+fn check(held bool, label String) void { if !held { panic("FAILED: " + label) } }
+
+fn accepted<T>($result Result<T, values.Fault>) T {
+    match result {
+        Ok(value): value
+        Err(problem): panic(problem.Code + ": " + problem.Message)
+    }
+}
+
+fn refusedAs<T>($result Result<T, values.Fault>, kind String) bool {
+    match result {
+        Ok(_): false
+        Err(problem): kit.IsAccountsFault(problem, kind)
+    }
+}
+
+fn freshFolder() String {
+    const folder = values.JoinPath([values.TemporaryDirectory(), "accounts-test-" + values.NewUuid()])
+    check(values.MakeDirectories(folder) == 0, "folder")
+    folder
+}
+
+/// Points the program at an empty configuration of its own.
+fn useFreshConfig() String {
+    const folder = freshFolder()
+    discard platform.SetEnvironment("XDG_CONFIG_HOME", folder, true)
+    discard platform.SetEnvironment("XDG_DATA_HOME", folder, true)
+    discard platform.SetEnvironment("XDG_CACHE_HOME", folder, true)
+    discard platform.SetEnvironment("XDG_DATA_DIRS", folder, true)
+    folder
+}
+
+fn writeText(path String, content String) void { discard accepted<bool>(WritePrivate(path, content)) }
+
+fn scopesOf(url String) cells.List<String> { cells.Split(fieldOf(url, "scope"), " ", 0) }
+
+fn fieldOf(url String, name String) String {
+    const query = accepted<appcore.Uri>(appcore.ParseUri(url)).GetQuery() else { return "" }
+    cells.OrEmpty(accepted<cells.Map<String, String>>(appcore.ParseUriParams(query)).Get(name))
+}
+
+fn addressOf(server appcore.HttpServer) String { "http://127.0.0.1:" + format.I32(server.GetUris().At(0).GetPort()) }
+
+fn respondJson(message appcore.ServerMessage, status u32, body String) void {
+    message.SetStatus(status)
+    message.SetResponse("application/json", values.OctetsOfText(body))
+}
+
+fn formOf(message appcore.ServerMessage) cells.Map<String, String> {
+    accepted<cells.Map<String, String>>(appcore.ParseUriParams(message.GetRequestBody().Text()))
+}
+
+fn md5(source String) String { platform.ComputeForText(platform.ChecksumType.Md5, source) }
+
+fn jwt(payload String) String { kit.Base64url(values.OctetsOfText("{\"alg\":\"none\"}")) + "." + kit.Base64url(values.OctetsOfText(payload)) + "." }
+
+test "the helpers make a folder" {
+    check(values.IsDirectory(freshFolder()), "folder")
+}

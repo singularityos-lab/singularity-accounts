@@ -1,0 +1,328 @@
+package main
+
+import sinty.appcore
+import sinty.cells
+import sinty.fibers
+import sinty.values
+import std.format
+import std.text as strings
+
+fn emptyStore() AccountStore { NewAccountStore(values.JoinPath([freshFolder(), "accounts.json"])) }
+
+fn withKeyring() bool { cells.OrEmpty(values.EnvironmentText("ACCOUNTS_TEST_KEYRING")) == "1" }
+
+test "sign-in asks for the data of the apps" {
+    for provider in ["google", "microsoft"] {
+        const client = NewOAuthClient()
+        client.SetProvider(provider)
+        client.SetClientId("consent-test")
+        client.SetAuthUri("https://sign-in.example/authorize")
+        const flow = NewOAuthFlow(provider, client)
+        const url = accepted<String>(flow.Start())
+        flow.base.Cancel()
+        const scopes = scopesOf(url)
+        check(HostOf(url) == "sign-in.example", "authorization endpoint kept")
+        check(fieldOf(url, "code_challenge_method") == "S256", "consent keeps PKCE")
+        check(fieldOf(url, "state") != "", "consent keeps state")
+        if provider == "google" {
+            for wanted in ["https://www.googleapis.com/auth/drive.appdata", "https://www.googleapis.com/auth/drive", "https://mail.google.com/"] { check(scopes.Contains(wanted), wanted) }
+            check(fieldOf(url, "prompt") == "consent", "Google re-sign-in requests consent")
+        } else { checkMicrosoftConsent(client, scopes) }
+    }
+}
+
+fn checkMicrosoftConsent(client OAuthClient, scopes cells.List<String>) void {
+    const graph = "https://graph.microsoft.com/"
+    for wanted in ["Files.ReadWrite.AppFolder", "Files.ReadWrite", "Mail.ReadWrite.Shared", "Mail.Send.Shared", "Calendars.ReadWrite.Shared", "Contacts.ReadWrite.Shared", "Mail.ReadWrite", "Mail.Send", "MailboxSettings.ReadWrite"] {
+        check(scopes.Contains(graph + wanted), wanted)
+    }
+    const imap = "https://outlook.office.com/IMAP.AccessAsUser.All"
+    const smtp = "https://outlook.office.com/SMTP.Send"
+    check(!scopes.Contains(imap) && !scopes.Contains(smtp), "Microsoft sign-in does not ask for IMAP")
+    const fallback = NewOAuthFlow("microsoft", client)
+    fallback.SetCapabilities(cells.TextsOf(["mail", MicrosoftImapFallback()]))
+    const asked = scopesOf(accepted<String>(fallback.Start()))
+    fallback.base.Cancel()
+    check(asked.Contains(imap) && asked.Contains(smtp), "IMAP fallback consent asks for IMAP and SMTP")
+    const refresh = wordsOf(ScopesFor("microsoft", "graph", ""))
+    check(refresh.Contains(graph + "Files.ReadWrite"), "existing Graph refresh kept")
+    check(!refresh.Contains(graph + "Files.ReadWrite.AppFolder"), "ordinary refresh does not expand consent")
+    check(!refresh.Contains(imap), "Graph refresh stays on its resource")
+    check(!wordsOf(ScopesFor("microsoft", "mail", "")).Contains(graph + "Files.ReadWrite.AppFolder"), "Mail refresh stays on its resource")
+}
+
+test "a disabled use is refused before the keyring is asked" {
+    const store = emptyStore()
+    for id in ["disabled", "unsupported", "google", "password"] {
+        const record = accountOf(if id == "google" { "google" } else { "microsoft" }, if id == "password" { "password" } else { "oauth2" }, "")
+        record.SetIdValue(id)
+        const uses = if id == "unsupported" { cells.TextsOf(["files", "photos"]) } else { cells.TextsOf(["mail", "photos"]) }
+        record.SetCapabilities(uses)
+        record.SetEnabled(if id == "disabled" { cells.TextsOf(["photos"]) } else { uses.Copy() })
+        store.Accounts().Add(record)
+    }
+    const accounts = NewService(store)
+    for record in store.Accounts().Items() {
+        const id = record.IdValue()
+        check(refusedAs<AccessToken>(accounts.GetAccessToken(id, "mail-graph", false), "INVALID"), "Graph Mail gate rejects " + id)
+        check(record.Attention() == "", "invalid route does not mark the account for sign-in")
+        for capability in ["unknown", "calendar", if id == "disabled" { "mail" } else { "unknown" }] {
+            for refresh in [false, true] { check(refusedAs<AccessToken>(accounts.GetAccessToken(id, capability, refresh), "INVALID"), "token gate " + id + " " + capability) }
+            check(refusedAs<Credentials>(accounts.GetCredentials(id, capability), "INVALID") && record.Attention() == "", "credentials gate " + id + " " + capability)
+        }
+    }
+}
+
+test "unknown accounts are not found" {
+    const accounts = NewService(emptyStore())
+    check(refusedAs<AccessToken>(accounts.GetAccessToken("none", "mail", false), "NOT_FOUND"), "token")
+    check(refusedAs<Credentials>(accounts.GetCredentials("none", "mail"), "NOT_FOUND"), "credentials")
+    check(refusedAs<bool>(accounts.RemoveAccount("none"), "NOT_FOUND"), "remove")
+}
+
+fn microsoftRecord(id String, mailApi String) AccountRecord {
+    const record = accountOf("microsoft", "oauth2", id + "@example.test")
+    record.SetIdValue(id)
+    record.SetCapabilities(cells.TextsOf(["mail", "calendar", "files"]))
+    record.SetEnabled(cells.TextsOf(["mail", "calendar", "files"]))
+    record.Endpoints().Set("imap-host", "outlook.office365.com")
+    record.Endpoints().Set("granted-scopes", "openid https://graph.microsoft.com/User.Read")
+    if mailApi != "" { record.Endpoints().Set("mail-api", strings.Copy(mailApi)) }
+    record
+}
+
+fn tokenServer(requested cells.List<String>, mail values.Var<bool>, imap values.Var<bool>) appcore.HttpServer {
+    const server = appcore.NewHttpServer("Microsoft token fixture")
+    const asked = requested.Clone()
+    const mailOn = mail.Clone()
+    const imapOn = imap.Clone()
+    server.AddHandler("/token", fn(message appcore.ServerMessage, path String, query cells.Map<String, String>) void capture($asked, $mailOn, $imapOn) {
+        const scope = cells.OrEmpty(formOf(message).Get("scope"))
+        const old = strings.Contains(scope, "outlook.office.com")
+        asked.Add(scope)
+        if (old && !imapOn.Get()) || (!old && !mailOn.Get()) {
+            respondJson(message, 400, "{\"error\":\"invalid_grant\",\"error_description\":\"AADSTS65001 consent required\"}")
+            return
+        }
+        const granted = if old {
+            "https://outlook.office.com/IMAP.AccessAsUser.All https://outlook.office.com/SMTP.Send"
+        } else {
+            "https://graph.microsoft.com/Mail.ReadWrite https://graph.microsoft.com/Mail.Send https://graph.microsoft.com/Mail.ReadWrite.Shared"
+        }
+        respondJson(message, 200, "{\"access_token\":\"fixture-" + format.I32(asked.Size()) + "\",\"expires_in\":3600,\"scope\":\"" + granted + "\"}")
+    })
+    discard accepted<bool>(server.ListenLocal(0, false))
+    server
+}
+
+fn signInScope(accounts Service, id String) String {
+    const settings = appcore.NewVariantBuilder("a{sv}")
+    settings.AddEntry(appcore.VariantString("account"), appcore.VariantString(id))
+    const started = accepted<StartedSignIn>(accounts.BeginSignIn("microsoft", settings.End()))
+    discard accepted<bool>(accounts.CancelSignIn(started.FlowId))
+    fieldOf(started.Url, "scope")
+}
+
+test "Microsoft mail moves to Graph and back" {
+    discard useFreshConfig()
+    const store = emptyStore()
+    const old = microsoftRecord("legacy", "")
+    const refused = microsoftRecord("refused", "imap")
+    const chosen = microsoftRecord("chosen", "imap")
+    chosen.Endpoints().Set("mail-fallback", "imap")
+    const fresh = microsoftRecord("fresh", "graph")
+    for record in [old.Clone(), refused.Clone(), chosen.Clone(), fresh.Clone()] { store.Accounts().Add(record) }
+    const accounts = NewService(store)
+    const requested = cells.Texts()
+    const mail = values.NewFlagVar(true)
+    const imap = values.NewFlagVar(true)
+    const server = tokenServer(requested, mail, imap)
+    const client = NewOAuthClient()
+    client.SetProvider("microsoft")
+    client.SetClientId("fixture-client")
+    client.SetTokenUri(addressOf(server) + "/token")
+    const changed = cells.Texts()
+    const heard = changed.Clone()
+    accounts.OnEvent(fn(event ServiceEvent) void capture($heard) {
+        match event {
+            AccountChanged(id): heard.Add(strings.Copy(id))
+            _: {}
+        }
+    })
+    check(LegacyImapMail(old) && !LegacyImapMail(chosen) && !LegacyImapMail(fresh), "legacy IMAP accounts are told apart")
+    check(accounts.MigrateMail(old, client, "fixture-refresh", 0) && old.Endpoint("mail-api", "") == "graph", "old IMAP account moves to Graph mail")
+    check(requested.Size() == 1 && strings.Contains(requested.At(0), "https://graph.microsoft.com/Mail.ReadWrite") && !strings.Contains(requested.At(0), "outlook.office.com"), "migration asks only for Graph Mail")
+    check(MicrosoftGranted(old.Endpoint("granted-scopes", ""), "https://graph.microsoft.com/Mail.ReadWrite.Shared"), "migration records the shared mailbox grant")
+    check(old.Endpoint("imap-host", "") == "outlook.office365.com" && old.Attention() == "", "migration keeps the account data")
+    check(changed.Contains("legacy"), "migration tells the apps")
+    const reloaded = NewAccountStore(store.Path()).Find("legacy")
+    check(!reloaded.IsNull() && reloaded.Endpoint("mail-api", "") == "graph", "migration is saved")
+    const before = requested.Size()
+    const token = accepted<AccessToken>(accounts.GetAccessToken("legacy", "mail-graph", false))
+    check(token.Token == "fixture-1" && requested.Size() == before, "the migrated account already has its Graph Mail token")
+
+    mail.Set(false)
+    check(!accounts.MigrateMail(refused, client, "fixture-refresh", 0) && refused.Endpoint("mail-api", "") == "imap" && refused.Attention() == "", "a tenant without Graph mail keeps IMAP")
+    check(!accounts.MigrateMail(chosen, client, "fixture-refresh", 0) && chosen.Endpoint("mail-api", "") == "imap", "a chosen IMAP fallback is never migrated")
+    mail.Set(true)
+
+    check(refusedAs<bool>(accounts.SetCapabilityEnabled("fresh", MicrosoftImapFallback(), true), "NEEDS_REAUTH"), "turning on IMAP asks for consent first")
+    check(fresh.Attention() == "consent" && fresh.Endpoint("pending-consent", "") == MicrosoftImapFallback() && fresh.Endpoint("mail-api", "") == "graph", "consent is pending")
+    discard accepted<bool>(accounts.SetCapabilityEnabled("fresh", MicrosoftImapFallback(), false))
+    check(fresh.Attention() == "" && fresh.Endpoint("pending-consent", "") == "" && fresh.Endpoint("mail-api", "") == "graph", "turning it off again drops the request")
+    fresh.Endpoints().Set("pending-consent", MicrosoftImapFallback())
+    imap.Set(false)
+    check(accounts.SettleMail(fresh, client, "fixture-refresh") != "" && fresh.Endpoint("mail-api", "") == "graph" && fresh.Endpoint("pending-consent", "") == "", "a tenant that refuses IMAP keeps Graph and says why")
+    fresh.Endpoints().Set("pending-consent", MicrosoftImapFallback())
+    imap.Set(true)
+    check(accounts.SettleMail(fresh, client, "fixture-refresh") == "", "IMAP fallback is accepted after consent")
+    check(fresh.Endpoint("mail-api", "") == "imap" && fresh.Endpoint("mail-fallback", "") == "imap" && ImapGranted(fresh), "IMAP fallback is on")
+    discard accepted<bool>(accounts.SetCapabilityEnabled("fresh", MicrosoftImapFallback(), false))
+    check(fresh.Endpoint("mail-api", "") == "graph" && fresh.Endpoint("mail-fallback", "") == "", "IMAP fallback can be switched back")
+    discard accepted<bool>(accounts.SetCapabilityEnabled("fresh", MicrosoftImapFallback(), true))
+    check(fresh.Endpoint("mail-api", "") == "imap", "a granted fallback switches without a new sign-in")
+    const google = accountOf("google", "oauth2", "")
+    google.SetIdValue("google")
+    google.SetCapabilities(cells.TextsOf(["mail"]))
+    store.Accounts().Add(google)
+    check(refusedAs<bool>(accounts.SetCapabilityEnabled("google", MicrosoftImapFallback(), true), "INVALID"), "only Microsoft accounts have the IMAP fallback")
+    const again = microsoftRecord("resign", "")
+    again.Endpoints().Set("granted-scopes", "https://graph.microsoft.com/Mail.ReadWrite https://graph.microsoft.com/Mail.Send")
+    check(accounts.SettleMail(again, client, "fixture-refresh") == "" && again.Endpoint("mail-api", "") == "graph", "signing in again moves an old IMAP account to Graph")
+    writeText(OAuthConfigUserPath(), "{\"microsoft\":{\"client_id\":\"fixture-client\",\"auth_uri\":\"https://sign-in.example/authorize\"}}")
+    check(strings.Contains(signInScope(accounts, "fresh"), "https://outlook.office.com/IMAP.AccessAsUser.All"), "signing in again keeps the chosen IMAP fallback")
+    check(!strings.Contains(signInScope(accounts, "legacy"), "https://outlook.office.com/IMAP.AccessAsUser.All"), "signing in again on Graph asks for no IMAP")
+    server.Disconnect()
+}
+
+fn discoveryText(issuer String, authorization String, offered String) String {
+    "{\"issuer\":\"" + issuer + "\",\"authorization_endpoint\":\"" + authorization + "\",\"token_endpoint\":\"" + issuer + "/token\",\"sinty_services\":{" + offered + "}}"
+}
+
+test "an organization describes its sign-in" {
+    const body = values.NewVar<String>("", fn(value String) String { strings.Copy(value) })
+    const shown = body.Clone()
+    const server = appcore.NewHttpServer("Organization fixture")
+    server.AddHandler("/.well-known/openid-configuration", fn(message appcore.ServerMessage, path String, query cells.Map<String, String>) void capture($shown) { respondJson(message, 200, shown.Get()) })
+    discard accepted<bool>(server.ListenLocal(0, false))
+    const issuer = addressOf(server)
+    body.Set(discoveryText(issuer, issuer + "/authorize", "\"cloud\":\"https://cloud.example\",\"it\":\"http://it.example\""))
+    const client = accepted<OAuthClient>(OAuthConfigDiscoverSinty(issuer))
+    check(client.ClientId() == OAuthConfigSintyClient() && client.AuthUri() == issuer + "/authorize" && client.TokenUri() == issuer + "/token", "discovery fills the sign-in addresses")
+    check(client.Endpoints().At("sinty-cloud") == "https://cloud.example" && client.Endpoints().At("files-api") == "sinty-cloud", "the cloud service becomes the files endpoint")
+    check(!client.Endpoints().Has("sinty-it"), "a plain http service on another host is ignored")
+    const again = OAuthConfigForAccount("sinty", client.Endpoints())
+    check(again.TokenUri() == issuer + "/token" && again.ClientId() == OAuthConfigSintyClient(), "a stored account refreshes against its own organization")
+    for wrong in [discoveryText("https://elsewhere.example", issuer + "/authorize", ""), discoveryText(issuer, "https://phish.example/authorize", "")] {
+        body.Set(strings.Copy(wrong))
+        check(refusedAs<OAuthClient>(OAuthConfigDiscoverSinty(issuer), "PROTOCOL"), "a discovery document for another place is refused")
+    }
+    check(refusedAs<OAuthClient>(OAuthConfigDiscoverSinty("http://id.example.org"), "INVALID"), "an organization over plain http is refused")
+    check(ConsentScopes("sinty", cells.NullList<String>()) == "openid profile", "the organization asks only for the sign-in")
+    server.Disconnect()
+}
+
+fn waitUntil($held fn() bool) bool {
+    const end = values.MonotonicMicros() + 5000000
+    while !held() && values.MonotonicMicros() < end { fibers.Sleep(10) }
+    held()
+}
+
+fn askLater(accounts Service, id String, capability String, refresh bool, finished values.Var<i32>, denied values.Var<i32>) void {
+    const speaker = accounts.Clone()
+    const account = strings.Copy(id)
+    const use = strings.Copy(capability)
+    const ended = finished.Clone()
+    const refusals = denied.Clone()
+    fibers.Start(fn() void capture($speaker, $account, $use, refresh, $ended, $refusals) {
+        if refusedAs<AccessToken>(speaker.GetAccessToken(account, use, refresh), "INVALID") { refusals.Set(refusals.Get() + 1) }
+        ended.Set(ended.Get() + 1)
+    })
+}
+
+test "a refresh does not outlive a disabled use" {
+    if !withKeyring() return
+    discard useFreshConfig()
+    const store = emptyStore()
+    const record = accountOf("microsoft", "oauth2", "fixture@example.test")
+    record.SetIdValue("synthetic-refresh")
+    record.SetCapabilities(cells.TextsOf(["mail", "files"]))
+    record.SetEnabled(cells.TextsOf(["mail", "files"]))
+    UseImapMail(record)
+    store.Accounts().Add(record)
+    const accounts = NewService(store)
+    discard accepted<bool>(StoreSecret(record, "refresh-token", "synthetic-refresh-token"))
+    const requests = values.NewIntVar(0)
+    const hold = values.NewFlagVar(false)
+    const pending = values.NewVar<appcore.ServerMessage>(appcore.NoServerMessage(), fn(value appcore.ServerMessage) appcore.ServerMessage { value.Clone() })
+    const counted = requests.Clone()
+    const holding = hold.Clone()
+    const waiting = pending.Clone()
+    const server = appcore.NewHttpServer("Account capability fixture")
+    server.AddHandler("/token", fn(message appcore.ServerMessage, path String, query cells.Map<String, String>) void capture($counted, $holding, $waiting) {
+        counted.Set(counted.Get() + 1)
+        respondJson(message, 200, "{\"access_token\":\"synthetic-" + format.I32(counted.Get()) + "\",\"expires_in\":3600}")
+        if holding.Get() {
+            message.Pause()
+            waiting.Set(message.Clone())
+        }
+    })
+    discard accepted<bool>(server.ListenLocal(0, false))
+    writeText(OAuthConfigUserPath(), "{\"microsoft\":{\"client_id\":\"synthetic-client\",\"token_uri\":\"" + addressOf(server) + "/token\"}}")
+    const id = record.IdValue()
+    for use in ["mail", "mail-graph", "files"] {
+        const first = accepted<AccessToken>(accounts.GetAccessToken(id, use, false)).Token
+        var count = requests.Get()
+        check(accepted<AccessToken>(accounts.GetAccessToken(id, use, false)).Token == first && requests.Get() == count, "cache is warm for " + use)
+        const toggle = if use == "files" { "files" } else { "mail" }
+        discard accepted<bool>(accounts.SetCapabilityEnabled(id, toggle, false))
+        check(refusedAs<AccessToken>(accounts.GetAccessToken(id, use, false), "INVALID") && requests.Get() == count, "disabled cache refuses " + use)
+        discard accepted<bool>(accounts.SetCapabilityEnabled(id, toggle, true))
+        check(accepted<AccessToken>(accounts.GetAccessToken(id, use, false)).Token != first && requests.Get() == count + 1, "re-enabled use fetches a fresh token")
+        for again in [false, true] {
+            hold.Set(true)
+            pending.Set(appcore.NoServerMessage())
+            const finished = values.NewIntVar(0)
+            const denied = values.NewIntVar(0)
+            askLater(accounts, id, use, true, finished, denied)
+            const arrived = pending.Clone()
+            check(waitUntil(fn() bool capture($arrived) { !arrived.Get().IsNull() }), "refresh reached the private HTTP server")
+            askLater(accounts, id, use, false, finished, denied)
+            fibers.Sleep(30)
+            discard accepted<bool>(accounts.SetCapabilityEnabled(id, toggle, false))
+            if again { discard accepted<bool>(accounts.SetCapabilityEnabled(id, toggle, true)) }
+            hold.Set(false)
+            pending.Get().Unpause()
+            const ended = finished.Clone()
+            check(waitUntil(fn() bool capture($ended) { ended.Get() == 2 }) && denied.Get() == 2, "in-flight and queued refresh refuse after the use changes")
+            discard accepted<bool>(accounts.SetCapabilityEnabled(id, toggle, true))
+            count = requests.Get()
+            discard accepted<AccessToken>(accounts.GetAccessToken(id, use, false))
+            check(requests.Get() == count + 1, "refused refresh is not cached")
+        }
+    }
+    server.Disconnect()
+    ClearSecrets(id)
+}
+
+test "the next refresh moves old mail" {
+    if !withKeyring() return
+    discard useFreshConfig()
+    const store = emptyStore()
+    const old = microsoftRecord("refresh-legacy", "")
+    store.Accounts().Add(old)
+    const accounts = NewService(store)
+    discard accepted<bool>(StoreSecret(old, "refresh-token", "fixture-refresh"))
+    const scopes = cells.Texts()
+    const server = tokenServer(scopes, values.NewFlagVar(true), values.NewFlagVar(true))
+    writeText(OAuthConfigUserPath(), "{\"microsoft\":{\"client_id\":\"fixture-client\",\"token_uri\":\"" + addressOf(server) + "/token\"}}")
+    const first = accepted<AccessToken>(accounts.GetAccessToken("refresh-legacy", "mail", false))
+    check(first.Token == "fixture-1" && strings.Contains(scopes.At(0), "IMAP.AccessAsUser.All"), "an old account still gets its IMAP token first")
+    const watched = old.Clone()
+    check(waitUntil(fn() bool capture($watched) { watched.Endpoint("mail-api", "") == "graph" }), "the next refresh moves the account")
+    check(scopes.Size() == 2 && strings.Contains(scopes.At(1), "Mail.ReadWrite"), "it asks for Graph mail")
+    const second = accepted<AccessToken>(accounts.GetAccessToken("refresh-legacy", "mail-graph", false))
+    check(second.Token == "fixture-2" && scopes.Size() == 2, "Graph Mail token comes from the migration")
+    server.Disconnect()
+    ClearSecrets("refresh-legacy")
+}

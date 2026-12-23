@@ -1,0 +1,114 @@
+package accountskit
+
+import sinty.appcore
+import sinty.cells
+import sinty.i18n
+import sinty.values
+import std.format
+import std.text as strings
+
+fn hostOf(address appcore.Uri) String { values.Down(cells.OrEmpty(address.GetHost())) }
+
+fn originOf(address appcore.Uri) String {
+    const host = hostOf(address)
+    const local = host == "localhost" || host == "[::1]" || host == "::1"
+    values.Down(address.GetScheme()) + "://" + (if local { "127.0.0.1" } else { host }) + ":" + format.I32(address.GetPort())
+}
+
+fn pathOf(address appcore.Uri) String {
+    const path = address.GetPath()
+    if path == "" return "/"
+    path
+}
+
+fn invalid(message String) values.Fault { AccountsFault("INVALID", Tr(message)) }
+
+/// Reads the authorization code from the address a person pasted, refusing answers of other sign-ins.
+fn ParseRedirect(pasted String, redirectUri String, expectedState String) Result<String, values.Fault> {
+    const trimmed = cells.Strip(pasted)
+    const address = if trimmed != "" && !strings.Contains(trimmed, "://") { "http://" + trimmed } else { trimmed }
+    const got = appcore.ParseUri(address) else { return .Err(invalid("That is not the address of the sign-in page")) }
+    const want = appcore.ParseUri(redirectUri) else { return .Err(invalid("That is not the address of the sign-in page")) }
+    if originOf(got) != originOf(want) || pathOf(got) != pathOf(want) {
+        return .Err(invalid("That address does not belong to this sign-in. Copy the address of the page your browser showed after you approved."))
+    }
+    const query = cells.OrEmpty(got.GetQuery())
+    if query == "" return .Err(invalid("The address has no sign-in answer in it"))
+    const fields = appcore.ParseUriParams(query) else { return .Err(invalid("The address has no sign-in answer in it")) }
+    if !cells.IsText(fields.Get("state"), expectedState) {
+        return .Err(invalid("That address belongs to another sign-in. Start again and copy the new address."))
+    }
+    if fields.Has("error") {
+        const problem = fields.At("error")
+        if problem == "access_denied" return .Err(AccountsFault("CANCELLED", Tr("Access was not granted.")))
+        const detail = cells.Or(fields.Get("error_description"), problem)
+        return .Err(AccountsFault("AUTH_FAILED", i18n.Fill1(Tr("The provider reported an error: %s"), detail)))
+    }
+    const code = cells.OrEmpty(fields.Get("code"))
+    if code == "" return .Err(invalid("The address has no authorization code in it"))
+    .Ok(code)
+}
+
+/// Tells if an address is the page of this computer that ends a sign-in.
+fn IsRedirect(uri String, redirectUri String) bool {
+    const got = appcore.ParseUri(uri) else { return false }
+    const want = appcore.ParseUri(redirectUri) else { return false }
+    const host = hostOf(got)
+    if host != "127.0.0.1" && host != "localhost" && host != "::1" && host != "[::1]" return false
+    originOf(got) == originOf(want) && pathOf(got) == pathOf(want)
+}
+
+fn queryField(uri String, name String) String {
+    const address = appcore.ParseUri(uri) else { return "" }
+    const query = address.GetQuery() else { return "" }
+    const fields = appcore.ParseUriParams(query) else { return "" }
+    cells.OrEmpty(fields.Get(name))
+}
+
+/// Returns the address the provider will go back to, empty when there is none.
+fn RedirectOf(authorizeUrl String) String { queryField(authorizeUrl, "redirect_uri") }
+
+fn IsMicrosoftLogin(uri String) bool {
+    const address = appcore.ParseUri(uri) else { return false }
+    const host = hostOf(address)
+    host == "login.microsoftonline.com" || host == "login.live.com" || host == "login.windows.net"
+}
+
+/// Returns the error line a Microsoft sign-in page shows, empty when there is none.
+fn ProviderError(pageText String) String {
+    const at = cells.IndexOf(pageText, "AADSTS", 0)
+    if at < 0 return ""
+    const rest = cells.Substring(pageText, at, -1)
+    const end = cells.IndexOf(rest, "\n", 0)
+    const line = cells.Strip(if end >= 0 { cells.Substring(rest, 0, end) } else { rest })
+    if cells.CharCount(line) <= 300 return line
+    cells.Substring(line, 0, cells.CharOffset(line, 300)) + "…"
+}
+
+/// Returns the address that reports an error to the service waiting for this sign-in.
+fn ErrorAnswer(authorizeUrl String, message String) String {
+    const redirect = RedirectOf(authorizeUrl)
+    const waiting = queryField(authorizeUrl, "state")
+    if redirect == "" || waiting == "" return ""
+    redirect + "?error=server_error&error_description=" + Escaped(message) + "&state=" + Escaped(waiting)
+}
+
+fn mentionsBlock(source String) bool {
+    const lower = values.Down(source)
+    strings.Contains(lower, "disallowed_useragent") || strings.Contains(lower, "disallowed useragent")
+}
+
+/// Tells if a page of the provider refuses to work inside this window.
+fn IsBlocked(uri String) bool {
+    const address = appcore.ParseUri(uri) else { return false }
+    const path = address.GetPath()
+    if strings.Contains(path, "/signin/rejected") || strings.Contains(path, "/signin/disallowed") return true
+    const query = address.GetQuery() else { return false }
+    const fields = appcore.ParseUriParams(query) else { return false }
+    for name in fields.Keys().Items() {
+        const value = fields.At(name)
+        if mentionsBlock(value) return true
+        if name == "authError" && mentionsBlock(BytesText(Base64urlDecode(value))) return true
+    }
+    false
+}

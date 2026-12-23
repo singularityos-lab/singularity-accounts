@@ -1,0 +1,589 @@
+package main
+
+import accountskit as kit
+import sinty.appcore
+import sinty.cells
+import sinty.i18n
+import sinty.jsondoc
+import sinty.numeric
+import sinty.platform
+import sinty.streams
+import sinty.values
+import std.format
+import std.text as strings
+
+struct oAuthClientData {
+    endpoints cells.Map<String, String>
+    provider String
+    clientId String
+    clientSecret String
+    authUri String
+    tokenUri String
+    source String
+    sourceKind String
+}
+
+struct OAuthClient implements cells.Handle<OAuthClient> {
+    cell cells.Cell<oAuthClientData>
+
+    fn Clone(self) OAuthClient { OAuthClient { cell = self.cell.Clone() } }
+
+    fn Same(self, other OAuthClient) bool { self.cell.Same(other.cell) }
+
+    fn IsNull(self) bool { self.cell.IsNull() }
+
+    fn Endpoints(self) cells.Map<String, String> { cells.Read(self.cell, fn(data oAuthClientData) cells.Map<String, String> { data.endpoints.Clone() }) }
+
+    fn SetEndpoints(self, value cells.Map<String, String>) void { self.cell.Edit(fn(&data oAuthClientData) void capture(value) { data.endpoints = value.Clone() }) }
+
+    fn Provider(self) String { cells.Read(self.cell, fn(data oAuthClientData) String { strings.Copy(data.provider) }) }
+
+    fn SetProvider(self, value String) void { self.cell.Edit(fn(&data oAuthClientData) void capture(value) { data.provider = strings.Copy(value) }) }
+
+    fn ClientId(self) String { cells.Read(self.cell, fn(data oAuthClientData) String { strings.Copy(data.clientId) }) }
+
+    fn SetClientId(self, value String) void { self.cell.Edit(fn(&data oAuthClientData) void capture(value) { data.clientId = strings.Copy(value) }) }
+
+    fn ClientSecret(self) String { cells.Read(self.cell, fn(data oAuthClientData) String { strings.Copy(data.clientSecret) }) }
+
+    fn SetClientSecret(self, value String) void { self.cell.Edit(fn(&data oAuthClientData) void capture(value) { data.clientSecret = strings.Copy(value) }) }
+
+    fn AuthUri(self) String { cells.Read(self.cell, fn(data oAuthClientData) String { strings.Copy(data.authUri) }) }
+
+    fn SetAuthUri(self, value String) void { self.cell.Edit(fn(&data oAuthClientData) void capture(value) { data.authUri = strings.Copy(value) }) }
+
+    fn TokenUri(self) String { cells.Read(self.cell, fn(data oAuthClientData) String { strings.Copy(data.tokenUri) }) }
+
+    fn SetTokenUri(self, value String) void { self.cell.Edit(fn(&data oAuthClientData) void capture(value) { data.tokenUri = strings.Copy(value) }) }
+
+    fn Source(self) String { cells.Read(self.cell, fn(data oAuthClientData) String { strings.Copy(data.source) }) }
+
+    fn SetSource(self, value String) void { self.cell.Edit(fn(&data oAuthClientData) void capture(value) { data.source = strings.Copy(value) }) }
+
+    fn SourceKind(self) String { cells.Read(self.cell, fn(data oAuthClientData) String { strings.Copy(data.sourceKind) }) }
+
+    fn SetSourceKind(self, value String) void { self.cell.Edit(fn(&data oAuthClientData) void capture(value) { data.sourceKind = strings.Copy(value) }) }
+
+    fn Configured(self) bool {
+        return cells.Strip(self.ClientId()) != ""
+    }
+}
+
+fn NoOAuthClient() OAuthClient { OAuthClient { cell = cells.NullCell<oAuthClientData>() } }
+
+fn oAuthClientFields() oAuthClientData {
+    oAuthClientData {
+        endpoints = cells.TextTable()
+        provider = ""
+        clientId = ""
+        clientSecret = ""
+        authUri = ""
+        tokenUri = ""
+        source = ""
+        sourceKind = ""
+    }
+}
+
+fn freshOAuthClient() OAuthClient {
+    OAuthClient { cell = cells.NewCell(oAuthClientFields()) }
+}
+
+fn NewOAuthClient() OAuthClient {
+    const made = freshOAuthClient()
+    made
+}
+
+fn OAuthConfigSintyClient() String { "desktop" }
+
+fn OAuthConfigUserPath() String {
+    return values.JoinPath([values.UserConfigDirectory(), "singularity", "accounts", "oauth-clients.json"])
+}
+
+fn OAuthConfigSystemPaths() cells.List<String> {
+    var paths = cells.Texts()
+    for dir in values.SystemDataDirectories().Items() {
+        paths.Add(values.JoinPath([strings.Copy(dir), "singularity", "oauth-clients.json"]))
+    }
+    paths.Add("/opt/local/share/singularity/oauth-clients.json")
+    paths.Add("/etc/singularity/oauth-clients.json")
+    return paths.Copy()
+}
+
+fn OAuthConfigDefaultsAuth(provider String) String {
+    if provider == "sinty" return ""
+    if provider == "spotify" return "https://accounts.spotify.com/authorize"
+    return "https://accounts.google.com/o/oauth2/v2/auth" if provider == "google" else "https://login.microsoftonline.com/common/oauth2/v2.0/authorize"
+}
+
+fn OAuthConfigDefaultsToken(provider String) String {
+    if provider == "sinty" return ""
+    if provider == "spotify" return "https://accounts.spotify.com/api/token"
+    return "https://oauth2.googleapis.com/token" if provider == "google" else "https://login.microsoftonline.com/common/oauth2/v2.0/token"
+}
+
+fn OAuthConfigStr(o jsondoc.Object, key String) String {
+    if !o.HasMember(key) return ""
+    const n = o.GetMember(key)
+    if n.GetNodeType() != jsondoc.NodeType.Value return ""
+    const v = n
+    if v.GetValueKind() == jsondoc.ValueKind.Text return cells.OrEmpty(n.GetString())
+    if v.GetValueKind() == jsondoc.ValueKind.Int return format.I64(n.GetInt())
+    if v.GetValueKind() == jsondoc.ValueKind.Bool {
+        return "true" if n.GetBoolean() else "false"
+    }
+    return ""
+}
+
+fn OAuthConfigApplyFile(client OAuthClient, path String) void {
+    if !values.FileExists(path) return
+    var failure Option<values.Fault> = .None
+    while true {
+        const parser = jsondoc.NewParser()
+        const got = parser.LoadFromFile(path) else fault {
+            failure = .Some(fault)
+            break
+        }
+        const root = parser.GetRoot()
+        if root.IsNull() || root.GetNodeType() != jsondoc.NodeType.Object return
+        const all = root.GetObject()
+        if !all.HasMember(client.Provider()) return
+        var o = all.GetObjectMember(client.Provider())
+        if o.HasMember("installed") && o.GetMember("installed").GetNodeType() == jsondoc.NodeType.Object {
+            o = o.GetObjectMember("installed")
+        }
+        if OAuthConfigStr(o, "client_id") != "" {
+            client.SetClientId(OAuthConfigStr(o, "client_id"))
+            client.SetClientSecret(OAuthConfigStr(o, "client_secret"))
+            client.SetSource(strings.Copy(path))
+            client.SetSourceKind(OAuthConfigKindOf(path))
+        }
+        const tenant = OAuthConfigStr(o, "tenant")
+        if tenant != "" && client.Provider() == "microsoft" {
+            client.SetAuthUri("https://login.microsoftonline.com/" + tenant + "/oauth2/v2.0/authorize")
+            client.SetTokenUri("https://login.microsoftonline.com/" + tenant + "/oauth2/v2.0/token")
+        }
+        if OAuthConfigStr(o, "auth_uri") != "" {
+            client.SetAuthUri(OAuthConfigStr(o, "auth_uri"))
+        }
+        if OAuthConfigStr(o, "token_uri") != "" {
+            client.SetTokenUri(OAuthConfigStr(o, "token_uri"))
+        }
+        if o.HasMember("endpoints") && o.GetMember("endpoints").GetNodeType() == jsondoc.NodeType.Object {
+            const eo = o.GetObjectMember("endpoints")
+            for k in eo.GetMembers().Items() {
+                client.Endpoints().Set(strings.Copy(k), OAuthConfigStr(eo, k))
+            }
+        }
+        break
+    }
+    match failure {
+        Some(e): {
+            values.Warn("cannot read " + path + ": " + e.Message)
+        }
+        None: {}
+    }
+}
+
+fn OAuthConfigKindOf(path String) String {
+    if path == OAuthConfigUserPath() return "user"
+    if strings.StartsWith(path, "/etc/") return "system"
+    return "distribution"
+}
+
+fn OAuthConfigApplyBuiltIn(client OAuthClient) void {
+    const google = client.Provider() == "google"
+    const microsoft = client.Provider() == "microsoft"
+    const id = if google { BuiltInGoogleClient() } else { if microsoft { BuiltInMicrosoftClient() } else { "" } }
+    if cells.Strip(id) == "" return
+    client.SetClientId(cells.Strip(id))
+    client.SetClientSecret(if google { cells.Strip(BuiltInGoogleSecret()) } else { "" })
+    client.SetSource("")
+    client.SetSourceKind("built-in")
+    const tenant = cells.Strip(BuiltInMicrosoftTenant())
+    if microsoft && tenant != "" {
+        client.SetAuthUri("https://login.microsoftonline.com/" + tenant + "/oauth2/v2.0/authorize")
+        client.SetTokenUri("https://login.microsoftonline.com/" + tenant + "/oauth2/v2.0/token")
+    }
+}
+
+fn OAuthConfigLoad(provider String) OAuthClient {
+    const client = NewOAuthClient()
+    client.SetProvider(strings.Copy(provider))
+    if provider == "sinty" {
+        client.SetClientId(OAuthConfigSintyClient())
+    }
+    client.SetAuthUri(OAuthConfigDefaultsAuth(provider))
+    client.SetTokenUri(OAuthConfigDefaultsToken(provider))
+    if !OAuthConfigUserOnly(provider) {
+        OAuthConfigApplyBuiltIn(client)
+        for p in OAuthConfigSystemPaths().Items() {
+            OAuthConfigApplyFile(client, p)
+        }
+    }
+    OAuthConfigApplyFile(client, OAuthConfigUserPath())
+    return client
+}
+
+fn OAuthConfigLocalAddress(url String) bool {
+    return strings.StartsWith(url, "http://127.0.0.1:") || strings.StartsWith(url, "http://localhost:") || url == "http://127.0.0.1" || url == "http://localhost"
+}
+
+fn OAuthConfigDiscoverSinty(issuer String) Result<OAuthClient, values.Fault> {
+    if !strings.StartsWith(issuer, "https://") && !OAuthConfigLocalAddress(issuer) {
+        return .Err(kit.AccountsFault("INVALID", kit.Tr("The organization address must start with https://")))
+    }
+    const reply = NewHttpProbe(false).Request("GET", issuer + "/.well-known/openid-configuration", .None, .None, .None, cells.NullMap<String, String>()) else fault { return .Err(fault) }
+    if reply.Status() == 404 {
+        return .Err(kit.AccountsFault("PROTOCOL", i18n.Fill1(kit.Tr("%s is not a Sinty organization"), HostOf(issuer))))
+    }
+    if reply.Status() != 200 {
+        return .Err(kit.AccountsFault("PROTOCOL", i18n.Fill1(kit.Tr("The organization answered HTTP %u"), format.U32(reply.Status()))))
+    }
+    const client = OAuthConfigLoad("sinty")
+    var failure Option<values.Fault> = .None
+    while true {
+        const parser = jsondoc.NewParser()
+        const got2 = parser.LoadFromData(reply.Body()) else fault {
+            failure = .Some(fault)
+            break
+        }
+        const root = parser.GetRoot()
+        if root.IsNull() || root.GetNodeType() != jsondoc.NodeType.Object {
+            failure = .Some(kit.AccountsFault("PROTOCOL", ""))
+            break
+        }
+        const o = root.GetObject()
+        if OAuthConfigStr(o, "issuer") != issuer {
+            failure = .Some(kit.AccountsFault("PROTOCOL", i18n.Fill1(kit.Tr("%s answered for another organization"), HostOf(issuer))))
+            break
+        }
+        client.SetAuthUri(OAuthConfigStr(o, "authorization_endpoint"))
+        client.SetTokenUri(OAuthConfigStr(o, "token_endpoint"))
+        for u in cells.TextsOf([client.AuthUri(), client.TokenUri()]).Items() {
+            if !strings.StartsWith(u, issuer + "/") {
+                failure = .Some(kit.AccountsFault("PROTOCOL", i18n.Fill1(kit.Tr("%s sent sign-in addresses outside the organization"), HostOf(issuer))))
+                break
+            }
+        }
+        if !failure.IsNone() break
+        client.Endpoints().Set("issuer", strings.Copy(issuer))
+        client.Endpoints().Set("auth-uri", client.AuthUri())
+        client.Endpoints().Set("token-uri", client.TokenUri())
+        client.Endpoints().Set("client-id", client.ClientId())
+        if o.HasMember("sinty_services") && o.GetMember("sinty_services").GetNodeType() == jsondoc.NodeType.Object {
+            const servicesValue = o.GetObjectMember("sinty_services")
+            const cloud = OAuthConfigStr(servicesValue, "cloud")
+            if strings.StartsWith(cloud, "https://") || OAuthConfigLocalAddress(cloud) {
+                client.Endpoints().Set("sinty-cloud", strings.Copy(cloud))
+                client.Endpoints().Set("files-api", "sinty-cloud")
+            }
+            const it = OAuthConfigStr(servicesValue, "it")
+            if strings.StartsWith(it, "https://") || OAuthConfigLocalAddress(it) {
+                client.Endpoints().Set("sinty-it", strings.Copy(it))
+            }
+        }
+        break
+    }
+    match failure {
+        Some(raised): {
+            if raised.Matches("Singularity.AccountsDaemon.AccountsError") return .Err(raised.Clone())
+            return .Err(kit.AccountsFault("PROTOCOL", i18n.Fill1(kit.Tr("%s is not a Sinty organization"), HostOf(issuer))))
+        }
+        None: {}
+    }
+    return .Ok(client)
+}
+
+fn OAuthConfigForAccount(provider String, endpoints cells.Map<String, String>) OAuthClient {
+    const client = OAuthConfigLoad(provider)
+    if provider != "sinty" return client
+    client.SetAuthUri(cells.Or(endpoints.Get("auth-uri"), ""))
+    client.SetTokenUri(cells.Or(endpoints.Get("token-uri"), ""))
+    if cells.Or(endpoints.Get("client-id"), "") != "" {
+        client.SetClientId(cells.OrEmpty(endpoints.Get("client-id")))
+    }
+    return client
+}
+
+fn OAuthConfigUserOnly(provider String) bool {
+    return provider == "spotify"
+}
+
+fn OAuthConfigStoreUser(provider String, clientId String, clientSecret String) Result<bool, values.Fault> {
+    var root = jsondoc.NewObject()
+    const path = OAuthConfigUserPath()
+    if values.FileExists(path) {
+        const parser = jsondoc.NewParser()
+        const got = parser.LoadFromFile(path) else fault { return .Err(fault) }
+        if !parser.GetRoot().IsNull() && parser.GetRoot().GetNodeType() == jsondoc.NodeType.Object {
+            root = parser.GetRoot().GetObject()
+        }
+    }
+    const entry = root.GetObjectMember(provider) if root.HasMember(provider) else jsondoc.NewObject()
+    if cells.Strip(clientId) == "" {
+        entry.RemoveMember("client_id")
+        entry.RemoveMember("client_secret")
+    } else {
+        entry.SetStringMember("client_id", cells.Strip(clientId))
+        if cells.Strip(clientSecret) != "" {
+            entry.SetStringMember("client_secret", cells.Strip(clientSecret))
+        } else {
+            entry.RemoveMember("client_secret")
+        }
+    }
+    if entry.GetSize() == 0 {
+        root.RemoveMember(provider)
+    } else {
+        root.SetObjectMember(provider, entry)
+    }
+    const node = jsondoc.NewNode(jsondoc.NodeType.Object)
+    node.SetObject(root)
+    const gen = jsondoc.NewGenerator()
+    gen.SetPretty(true)
+    gen.SetRoot(node)
+    WritePrivate(path, gen.ToData())
+}
+
+struct tokenSetData {
+    accessToken String
+    refreshToken String
+    idToken String
+    expiresIn i32
+    scope String
+}
+
+struct TokenSet implements cells.Handle<TokenSet> {
+    cell cells.Cell<tokenSetData>
+
+    fn Clone(self) TokenSet { TokenSet { cell = self.cell.Clone() } }
+
+    fn Same(self, other TokenSet) bool { self.cell.Same(other.cell) }
+
+    fn IsNull(self) bool { self.cell.IsNull() }
+
+    fn AccessToken(self) String { cells.Read(self.cell, fn(data tokenSetData) String { strings.Copy(data.accessToken) }) }
+
+    fn SetAccessToken(self, value String) void { self.cell.Edit(fn(&data tokenSetData) void capture(value) { data.accessToken = strings.Copy(value) }) }
+
+    fn RefreshToken(self) String { cells.Read(self.cell, fn(data tokenSetData) String { strings.Copy(data.refreshToken) }) }
+
+    fn SetRefreshToken(self, value String) void { self.cell.Edit(fn(&data tokenSetData) void capture(value) { data.refreshToken = strings.Copy(value) }) }
+
+    fn IdToken(self) String { cells.Read(self.cell, fn(data tokenSetData) String { strings.Copy(data.idToken) }) }
+
+    fn SetIdToken(self, value String) void { self.cell.Edit(fn(&data tokenSetData) void capture(value) { data.idToken = strings.Copy(value) }) }
+
+    fn ExpiresIn(self) i32 { cells.Read(self.cell, fn(data tokenSetData) i32 { data.expiresIn }) }
+
+    fn SetExpiresIn(self, value i32) void { self.cell.Edit(fn(&data tokenSetData) void capture(value) { data.expiresIn = value }) }
+
+    fn Scope(self) String { cells.Read(self.cell, fn(data tokenSetData) String { strings.Copy(data.scope) }) }
+
+    fn SetScope(self, value String) void { self.cell.Edit(fn(&data tokenSetData) void capture(value) { data.scope = strings.Copy(value) }) }
+
+    fn Identity(self) String {
+        const claims = TokenSetJwtClaims(self.IdToken())
+        if claims.IsNull() return ""
+        for key in cells.TextsOf(["email", "preferred_username", "upn", "unique_name"]).Items() {
+            if claims.HasMember(key) {
+                const found = textMember(claims, key)
+                if found != "" return found
+            }
+        }
+        return ""
+    }
+
+    fn DisplayName(self) String {
+        const claims = TokenSetJwtClaims(self.IdToken())
+        if claims.IsNull() return ""
+        textMember(claims, "name")
+    }
+}
+
+fn NoTokenSet() TokenSet { TokenSet { cell = cells.NullCell<tokenSetData>() } }
+
+fn tokenSetFields() tokenSetData {
+    tokenSetData {
+        accessToken = ""
+        refreshToken = ""
+        idToken = ""
+        expiresIn = 3600
+        scope = ""
+    }
+}
+
+fn freshTokenSet() TokenSet {
+    TokenSet { cell = cells.NewCell(tokenSetFields()) }
+}
+
+fn NewTokenSet() TokenSet {
+    const made = freshTokenSet()
+    made
+}
+
+fn parsedObject(body String) jsondoc.Object {
+    const parser = jsondoc.NewParser()
+    const read = parser.LoadFromData(body) else { return jsondoc.NoObject() }
+    discard read
+    const root = parser.GetRoot()
+    if root.IsNull() || root.GetNodeType() != jsondoc.NodeType.Object return jsondoc.NoObject()
+    root.GetObject()
+}
+
+fn textMember(source jsondoc.Object, name String) String {
+    if !source.HasMember(name) return ""
+    cells.OrEmpty(source.GetMember(name).GetString())
+}
+
+/// Reads the tokens a sign-in server sent.
+fn TokenSetParse(body String) Result<TokenSet, values.Fault> {
+    const answer = parsedObject(body)
+    if answer.IsNull() return .Err(kit.AccountsFault("PROTOCOL", kit.Tr("The sign-in server sent an unexpected answer")))
+    const made = NewTokenSet()
+    made.SetAccessToken(textMember(answer, "access_token"))
+    made.SetRefreshToken(textMember(answer, "refresh_token"))
+    made.SetIdToken(textMember(answer, "id_token"))
+    made.SetScope(textMember(answer, "scope"))
+    if answer.HasMember("expires_in") {
+        const life = answer.GetMember("expires_in")
+        made.SetExpiresIn(if life.GetValueKind() == jsondoc.ValueKind.Text { numeric.ParseInt(cells.OrEmpty(life.GetString())) } else { values.IntOfI64(life.GetInt()) })
+    }
+    if made.AccessToken() == "" return .Err(kit.AccountsFault("PROTOCOL", kit.Tr("The sign-in server did not return a token")))
+    .Ok(made)
+}
+
+/// Returns what a signed identity says about the person, without checking the signature.
+fn TokenSetJwtClaims(jwt String) jsondoc.Object {
+    const parts = cells.Split(jwt, ".", 0)
+    if parts.Size() < 2 return jsondoc.NoObject()
+    parsedObject(kit.BytesText(kit.Base64urlDecode(parts.At(1))))
+}
+
+struct tokenClientData {
+    session appcore.HttpSession
+}
+
+struct TokenClient implements cells.Handle<TokenClient> {
+    cell cells.Cell<tokenClientData>
+
+    fn Clone(self) TokenClient { TokenClient { cell = self.cell.Clone() } }
+
+    fn Same(self, other TokenClient) bool { self.cell.Same(other.cell) }
+
+    fn IsNull(self) bool { self.cell.IsNull() }
+
+    fn Session(self) appcore.HttpSession { cells.Read(self.cell, fn(data tokenClientData) appcore.HttpSession { data.session.Clone() }) }
+
+    fn SetSession(self, value appcore.HttpSession) void { self.cell.Edit(fn(&data tokenClientData) void capture(value) { data.session = value.Clone() }) }
+
+    fn Request(self, url String, fields cells.Map<String, String>) Result<TokenSet, values.Fault> {
+        const msg = appcore.NewHttpMessage("POST", url)
+        if msg.IsNull() {
+            return .Err(kit.AccountsFault("INVALID", kit.Tr("The sign-in address is not valid")))
+        }
+        msg.GetRequestHeaders().Append("Accept", "application/json")
+        msg.SetRequestBodyFromBytes("application/x-www-form-urlencoded", values.OctetsOfText(TokenClientForm(fields)))
+        const body = ReadBounded(self.Session(), msg, 1048576) else fault {
+            return .Err(kit.AccountsFault("NETWORK", i18n.Fill1(kit.Tr("Can't reach the sign-in server: %s"), fault.Message)))
+        }
+        const received = kit.BytesText(body)
+        if msg.StatusCode() >= 200 && msg.StatusCode() < 300 return TokenSetParse(received)
+        const answer = parsedObject(received)
+        const error = if answer.IsNull() { "" } else { textMember(answer, "error") }
+        const description = if answer.IsNull() { "" } else { textMember(answer, "error_description") }
+        if error == "invalid_grant" || error == "interaction_required" || error == "consent_required" {
+            return .Err(kit.AccountsFault("NEEDS_REAUTH", kit.Tr("Sign-in expired or revoked. Sign in again.")))
+        }
+        if error == "invalid_client" || error == "unauthorized_client" {
+            return .Err(kit.AccountsFault("NOT_CONFIGURED", i18n.Fill1(kit.Tr("The provider rejected this system's registration (%s)"), error)))
+        }
+        return .Err(kit.AccountsFault("PROTOCOL", i18n.Fill1(kit.Tr("The sign-in server refused the request: %s"), if description != "" { description } else { if error != "" { error } else { "HTTP " + format.U32(msg.StatusCode()) } })))
+    }
+
+    fn ExchangeCode(self, client OAuthClient, code String, redirectUri String, verifier String) Result<TokenSet, values.Fault> {
+        const f = cells.TextTable()
+        f.Set("grant_type", "authorization_code")
+        f.Set("code", strings.Copy(code))
+        f.Set("redirect_uri", strings.Copy(redirectUri))
+        f.Set("client_id", client.ClientId())
+        if client.ClientSecret() != "" {
+            f.Set("client_secret", client.ClientSecret())
+        }
+        f.Set("code_verifier", strings.Copy(verifier))
+        self.Request(client.TokenUri(), f)
+    }
+
+    fn Refresh(self, client OAuthClient, refreshToken String, scope Option<String>) Result<TokenSet, values.Fault> {
+        const f = cells.TextTable()
+        f.Set("grant_type", "refresh_token")
+        f.Set("refresh_token", strings.Copy(refreshToken))
+        f.Set("client_id", client.ClientId())
+        if client.ClientSecret() != "" {
+            f.Set("client_secret", client.ClientSecret())
+        }
+        if !scope.IsNone() && !cells.IsText(scope, "") {
+            f.Set("scope", cells.OrEmpty(scope))
+        }
+        self.Request(client.TokenUri(), f)
+    }
+}
+
+fn NoTokenClient() TokenClient { TokenClient { cell = cells.NullCell<tokenClientData>() } }
+
+fn tokenClientFields() tokenClientData {
+    tokenClientData {
+        session = appcore.NoHttpSession()
+    }
+}
+
+fn freshTokenClient() TokenClient {
+    TokenClient { cell = cells.NewCell(tokenClientFields()) }
+}
+
+fn NewTokenClient() TokenClient {
+    const made = freshTokenClient()
+    made.SetSession(appcore.NewHttpSession())
+    made.Session().SetUserAgent("Singularity Online Accounts")
+    made.Session().SetTimeout(30)
+    made
+}
+
+/// Sends a request and reads its answer, giving up when it is larger than the limit.
+fn ReadBounded(session appcore.HttpSession, message appcore.HttpMessage, limit i64) Result<values.Octets, values.Fault> {
+    const stream = session.Send(message, streams.NoCancellable()) else fault { return .Err(fault) }
+    if message.GetResponseHeaders().GetContentLength() > limit return .Err(tooLarge())
+    const body = values.NewOctets(0)
+    const chunk = values.NewOctets(65536)
+    while true {
+        const count = stream.Read(chunk, streams.NoCancellable()) else fault { return .Err(fault) }
+        if count <= 0 break
+        if i64.From(body.Size()) + count > limit {
+            discard stream.Close(streams.NoCancellable())
+            return .Err(tooLarge())
+        }
+        body.AddAll(chunk.Slice(0, values.IntOfI64(count)))
+    }
+    discard stream.Close(streams.NoCancellable())
+    .Ok(body)
+}
+
+fn tooLarge() values.Fault { values.NewFault("GLib.IOError.MESSAGE_TOO_LARGE", "The response is too large") }
+
+/// Writes the fields of a web form.
+fn TokenClientForm(fields cells.Map<String, String>) String {
+    const form = cells.NewWriter()
+    for name in fields.Keys().Items() {
+        if form.Text() != "" { form.Append("&") }
+        form.Append(kit.Escaped(name) + "=" + kit.Escaped(fields.At(name)))
+    }
+    form.Text()
+}
+
+fn NewVerifier() String { kit.RandomToken(48) }
+
+/// Returns the challenge that goes with a verifier.
+fn ChallengeOf(verifier String) String {
+    const checksum = platform.NewChecksum(platform.ChecksumType.Sha256)
+    checksum.Update(values.OctetsOfText(verifier), cells.Length(verifier))
+    kit.Base64url(checksum.GetDigest())
+}

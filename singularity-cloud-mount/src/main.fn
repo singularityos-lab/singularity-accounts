@@ -1,0 +1,69 @@
+package main
+
+import linux
+import sinty
+import sinty.cells
+import sinty.i18n
+import sinty.values
+import sit
+import sit.gio as gio
+import std.text
+import texts
+
+fn wakeCode() u64 { 1 }
+
+fn quitCode() u64 { 2 }
+
+fn quitOn(signum i32, emitter sit.Emitter) void {
+    discard sit.UnixSignalAdd(0, signum, fn() bool capture(emitter) {
+        emitter.Emit(quitCode())
+        false
+    })
+}
+
+fn main(args [String]) i32 {
+    discard linux.IgnoreBrokenPipes()
+    cells.UseThreads()
+    i18n.SetLocale("singularity-accounts", i18n.ProgramLocaleDirectory())
+    const runtime = sinty.Start(mountName(), "")
+    const emitter = runtime.Emitter()
+    const application = sinty.NewApplication(mountName(), runtime.Emitter(), true, wakeCode(), wakeCode())
+    application.Native.SetFlags(sit.ApplicationFlagsIsService() | sit.ApplicationFlagsNonUnique())
+    var program = texts.NewList()
+    program.Append("singularity-cloud-mount")
+    for argument in args { program.Append(text.Copy(argument)) }
+    sinty.RunApplication($application, program, fn(application sinty.Application) i32 capture($runtime, emitter) {
+        for signum in [15, 2, 1] { quitOn(signum, emitter) }
+        const controller = NewController()
+        const bus = sinty.SessionBus() else { return 0 }
+        discard bus.OnClosed(fn() void capture(emitter) {
+            gio.Message(logDomain(), "the session ended")
+            emitter.Emit(quitCode())
+        })
+        const exported = ExportMounts(bus, controller) else problem {
+            gio.Critical(logDomain(), "cannot export the cloud mount service: " + problem)
+            return 0
+        }
+        const started = values.NewFlagVar(false)
+        const running = started.Clone()
+        const waiting = started.Clone()
+        const beginning = controller.Clone()
+        discard bus.WatchName(mountName(), fn(present bool) void capture($waiting, $beginning) {
+            if !present || waiting.Get() return
+            waiting.Set(true)
+            beginning.Start()
+        })
+        const owner = bus.OwnNameWith(mountName(), 4, fn() void capture(emitter, $running) {
+            values.Warn("lost dev.sinty.CloudMount" if running.Get() else "dev.sinty.CloudMount is already running")
+            emitter.Emit(quitCode())
+        })
+        while true {
+            const event = runtime.Next() else { break }
+            if event.Code == quitCode() break
+        }
+        controller.StopAll()
+        discard owner
+        discard exported
+        0
+    })
+}

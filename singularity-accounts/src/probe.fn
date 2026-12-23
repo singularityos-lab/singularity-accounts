@@ -1,0 +1,456 @@
+package main
+
+import accountskit as kit
+import sinty.appcore
+import sinty.cells
+import sinty.i18n
+import sinty.platform
+import sinty.streams
+import sinty.values
+import std.format
+import std.text as strings
+
+struct httpResultData {
+    status u32
+    body String
+    headers appcore.MessageHeaders
+    url String
+}
+
+struct HttpResult implements cells.Handle<HttpResult> {
+    cell cells.Cell<httpResultData>
+
+    fn Clone(self) HttpResult { HttpResult { cell = self.cell.Clone() } }
+
+    fn Same(self, other HttpResult) bool { self.cell.Same(other.cell) }
+
+    fn IsNull(self) bool { self.cell.IsNull() }
+
+    fn Status(self) u32 { cells.Read(self.cell, fn(data httpResultData) u32 { data.status }) }
+
+    fn SetStatus(self, value u32) void { self.cell.Edit(fn(&data httpResultData) void capture(value) { data.status = value }) }
+
+    fn Body(self) String { cells.Read(self.cell, fn(data httpResultData) String { strings.Copy(data.body) }) }
+
+    fn SetBody(self, value String) void { self.cell.Edit(fn(&data httpResultData) void capture(value) { data.body = strings.Copy(value) }) }
+
+    fn Headers(self) appcore.MessageHeaders { cells.Read(self.cell, fn(data httpResultData) appcore.MessageHeaders { data.headers.Clone() }) }
+
+    fn SetHeaders(self, value appcore.MessageHeaders) void { self.cell.Edit(fn(&data httpResultData) void capture(value) { data.headers = value.Clone() }) }
+
+    fn Url(self) String { cells.Read(self.cell, fn(data httpResultData) String { strings.Copy(data.url) }) }
+
+    fn SetUrl(self, value String) void { self.cell.Edit(fn(&data httpResultData) void capture(value) { data.url = strings.Copy(value) }) }
+}
+
+fn NoHttpResult() HttpResult { HttpResult { cell = cells.NullCell<httpResultData>() } }
+
+fn httpResultFields() httpResultData {
+    httpResultData {
+        status = 0
+        body = ""
+        headers = appcore.NoMessageHeaders()
+        url = ""
+    }
+}
+
+fn freshHttpResult() HttpResult {
+    HttpResult { cell = cells.NewCell(httpResultFields()) }
+}
+
+fn NewHttpResult() HttpResult {
+    const made = freshHttpResult()
+    made
+}
+
+struct httpProbeData {
+    session appcore.HttpSession
+    acceptInvalid bool
+}
+
+struct HttpProbe implements cells.Handle<HttpProbe> {
+    cell cells.Cell<httpProbeData>
+
+    fn Clone(self) HttpProbe { HttpProbe { cell = self.cell.Clone() } }
+
+    fn Same(self, other HttpProbe) bool { self.cell.Same(other.cell) }
+
+    fn IsNull(self) bool { self.cell.IsNull() }
+
+    fn Session(self) appcore.HttpSession { cells.Read(self.cell, fn(data httpProbeData) appcore.HttpSession { data.session.Clone() }) }
+
+    fn SetSession(self, value appcore.HttpSession) void { self.cell.Edit(fn(&data httpProbeData) void capture(value) { data.session = value.Clone() }) }
+
+    fn AcceptInvalid(self) bool { cells.Read(self.cell, fn(data httpProbeData) bool { data.acceptInvalid }) }
+
+    fn SetAcceptInvalid(self, value bool) void { self.cell.Edit(fn(&data httpProbeData) void capture(value) { data.acceptInvalid = value }) }
+
+    /// Sends a request, following up to six redirects with the same headers.
+    fn Request(self, method String, url String, authorization Option<String>, contentType Option<String>, body Option<String>, headers cells.Map<String, String>) Result<HttpResult, values.Fault> {
+        var current = strings.Copy(url)
+        for hop in range(0, 6, 1) {
+            const message = requestFor(method, current) else {
+                return .Err(kit.AccountsFault("INVALID", i18n.Fill1(kit.Tr("The address %s is not valid"), current)))
+            }
+            message.SetFollowsRedirects(false)
+            if authorization.IsSome() { message.GetRequestHeaders().Replace("Authorization", cells.OrEmpty(authorization)) }
+            if !headers.IsNull() {
+                for name in headers.Keys().Items() { message.GetRequestHeaders().Replace(name, headers.At(name)) }
+            }
+            if body.IsSome() { message.SetRequestBodyFromBytes(cells.OrEmpty(contentType), values.OctetsOfText(cells.OrEmpty(body))) }
+            if self.AcceptInvalid() { message.SetTrustsAny(true) }
+            const data = ReadBounded(self.Session(), message, 4194304) else fault {
+                return .Err(kit.AccountsFault("NETWORK", i18n.Fill2(kit.Tr("Can't reach %s: %s"), HostOf(current), fault.Message)))
+            }
+            const status = message.StatusCode()
+            const location = message.GetResponseHeaders().GetOne("Location")
+            if isRedirectStatus(status) && location.IsSome() {
+                current = resolved(current, cells.OrEmpty(location))
+                continue
+            }
+            const result = NewHttpResult()
+            result.SetStatus(status)
+            result.SetBody(kit.BytesText(data))
+            result.SetHeaders(message.GetResponseHeaders())
+            result.SetUrl(current)
+            return .Ok(result)
+        }
+        .Err(kit.AccountsFault("PROTOCOL", kit.Tr("Too many redirects")))
+    }
+}
+
+fn isRedirectStatus(status u32) bool { status == 301 || status == 302 || status == 303 || status == 307 || status == 308 }
+
+/// Resolves an address against another one; the reference stays as it is when that is not possible.
+fn resolved(base String, reference String) String {
+    const found = appcore.ResolveUri(.Some(strings.Copy(base)), reference) else { return strings.Copy(reference) }
+    found
+}
+
+fn requestFor(method String, url String) Option<appcore.HttpMessage> {
+    const address = appcore.ParseUri(url) else { return .None }
+    const target = if address.GetPath() == "" {
+        appcore.BuildUri(address.GetScheme(), address.GetUserinfo(), address.GetHost(), address.GetPort(), "/", address.GetQuery(), address.GetFragment())
+    } else { address }
+    const message = appcore.NewHttpMessageFromUri(method, target)
+    if message.IsNull() return .None
+    .Some(message)
+}
+
+fn NoHttpProbe() HttpProbe { HttpProbe { cell = cells.NullCell<httpProbeData>() } }
+
+fn httpProbeFields() httpProbeData {
+    httpProbeData {
+        session = appcore.NoHttpSession()
+        acceptInvalid = false
+    }
+}
+
+fn freshHttpProbe() HttpProbe {
+    HttpProbe { cell = cells.NewCell(httpProbeFields()) }
+}
+
+fn NewHttpProbe(acceptInvalid bool) HttpProbe {
+    const made = freshHttpProbe()
+    made.SetSession(appcore.NewHttpSession())
+    made.Session().SetUserAgent("Singularity Online Accounts")
+    made.Session().SetTimeout(30)
+    made.SetAcceptInvalid(acceptInvalid)
+    made
+}
+
+fn HttpProbeBasic(user String, secret String) String {
+    return "Basic " + values.EncodeBase64(values.OctetsOfText(user + ":" + secret))
+}
+
+struct mailProbeData {
+    stream streams.IOStream
+    input streams.InputStream
+    output streams.OutputStream
+    acceptInvalid bool
+    host String
+}
+
+struct MailProbe implements cells.Handle<MailProbe> {
+    cell cells.Cell<mailProbeData>
+
+    fn Clone(self) MailProbe { MailProbe { cell = self.cell.Clone() } }
+
+    fn Same(self, other MailProbe) bool { self.cell.Same(other.cell) }
+
+    fn IsNull(self) bool { self.cell.IsNull() }
+
+    fn Stream(self) streams.IOStream { cells.Read(self.cell, fn(data mailProbeData) streams.IOStream { data.stream.Clone() }) }
+
+    fn SetStream(self, value streams.IOStream) void { self.cell.Edit(fn(&data mailProbeData) void capture(value) { data.stream = value.Clone() }) }
+
+    fn Input(self) streams.InputStream { cells.Read(self.cell, fn(data mailProbeData) streams.InputStream { data.input.Clone() }) }
+
+    fn SetInput(self, value streams.InputStream) void { self.cell.Edit(fn(&data mailProbeData) void capture(value) { data.input = value.Clone() }) }
+
+    fn Output(self) streams.OutputStream { cells.Read(self.cell, fn(data mailProbeData) streams.OutputStream { data.output.Clone() }) }
+
+    fn SetOutput(self, value streams.OutputStream) void { self.cell.Edit(fn(&data mailProbeData) void capture(value) { data.output = value.Clone() }) }
+
+    fn AcceptInvalid(self) bool { cells.Read(self.cell, fn(data mailProbeData) bool { data.acceptInvalid }) }
+
+    fn SetAcceptInvalid(self, value bool) void { self.cell.Edit(fn(&data mailProbeData) void capture(value) { data.acceptInvalid = value }) }
+
+    fn Host(self) String { cells.Read(self.cell, fn(data mailProbeData) String { strings.Copy(data.host) }) }
+
+    fn SetHost(self, value String) void { self.cell.Edit(fn(&data mailProbeData) void capture(value) { data.host = strings.Copy(value) }) }
+
+    fn ConnectTo(self, port u16, tls bool) Result<bool, values.Fault> {
+        const client = streams.NewSocketClient()
+        client.SetTimeout(20)
+        const plain = client.ConnectToHost(self.Host(), port, streams.NoCancellable()) else fault { return .Err(self.unreachable(fault)) }
+        if !tls {
+            self.ApplyStream(plain)
+            return .Ok(true)
+        }
+        const secured = self.Secure(plain) else fault { return .Err(self.unreachable(fault)) }
+        self.ApplyStream(secured)
+        .Ok(true)
+    }
+
+    fn unreachable(self, fault values.Fault) values.Fault {
+        kit.AccountsFault("NETWORK", i18n.Fill2(kit.Tr("Can't reach %s: %s"), self.Host(), fault.Message))
+    }
+
+    fn Secure(self, stream streams.IOStream) Result<streams.IOStream, values.Fault> {
+        const secured = streams.SecureClient(stream, self.Host())
+        if self.AcceptInvalid() { secured.OnAcceptCertificate(fn(peer streams.Certificate, flags i32) bool { true }) }
+        const done = secured.Handshake(streams.NoCancellable()) else fault { return .Err(fault) }
+        discard done
+        .Ok(secured)
+    }
+
+    fn ApplyStream(self, s streams.IOStream) void {
+        self.SetStream(s.Clone())
+        self.SetInput(s.Input().Clone())
+        self.Input().SetNewlineType(streams.Newline.CrLf)
+        self.SetOutput(s.Output())
+    }
+
+    fn StartTls(self) Result<bool, values.Fault> {
+        const secured = self.Secure(self.Stream()) else fault {
+            return .Err(kit.AccountsFault("NETWORK", i18n.Fill2(kit.Tr("Secure connection to %s failed: %s"), self.Host(), fault.Message)))
+        }
+        self.ApplyStream(secured)
+        .Ok(true)
+    }
+
+    fn ReadLine(self) Result<String, values.Fault> {
+        const read = self.Input().ReadLine(streams.NoCancellable()) else fault { return .Err(kit.AccountsFault("NETWORK", fault.Message)) }
+        const line = read else { return .Err(kit.AccountsFault("NETWORK", i18n.Fill1(kit.Tr("%s closed the connection"), self.Host()))) }
+        .Ok(line)
+    }
+
+    fn WriteLine(self, line String) Result<bool, values.Fault> {
+        const sent = self.Output().PutString(line + "\r\n", streams.NoCancellable()) else fault { return .Err(kit.AccountsFault("NETWORK", fault.Message)) }
+        discard sent
+        .Ok(true)
+    }
+
+    fn Close(self) void {
+        if self.Stream().IsNull() return
+        discard self.Stream().Close(streams.NoCancellable())
+    }
+
+    fn ImapCommand(self, tag String, command String) Result<String, values.Fault> {
+        const done = self.WriteLine(tag + " " + command) else fault { return .Err(fault) }
+        discard done
+        while true {
+            const line = self.ReadLine() else fault { return .Err(fault) }
+            if strings.StartsWith(line, "+") {
+                const answered = self.WriteLine("") else fault { return .Err(fault) }
+                discard answered
+                continue
+            }
+            if strings.StartsWith(line, tag + " ") return .Ok(cells.Substring(line, cells.Length(tag) + 1, -1))
+        }
+    }
+
+    fn ImapLogin(self, port u16, security String, user String, secret String, mechanism String) Result<bool, values.Fault> {
+        const done = self.ConnectTo(port, security == "tls") else fault { return .Err(fault) }
+        discard done
+        const greeting = self.ReadLine() else fault { return .Err(fault) }
+        if !strings.StartsWith(greeting, "* OK") && !strings.StartsWith(greeting, "* PREAUTH") {
+            self.Close()
+            return .Err(kit.AccountsFault("PROTOCOL", i18n.Fill1(kit.Tr("%s is not an IMAP server"), self.Host())))
+        }
+        if security == "starttls" {
+            const r = self.ImapCommand("a1", "STARTTLS") else fault { return .Err(fault) }
+            if !strings.StartsWith(r, "OK") {
+                self.Close()
+                return .Err(kit.AccountsFault("PROTOCOL", i18n.Fill1(kit.Tr("%s does not offer STARTTLS"), self.Host())))
+            }
+            const done2 = self.StartTls() else fault { return .Err(fault) }
+            discard done2
+        }
+        const command = if mechanism == "oauth2" { "AUTHENTICATE XOAUTH2 " + bearerAnswer(user, secret) } else { "LOGIN " + MailProbeQuote(user) + " " + MailProbeQuote(secret) }
+        const result = self.ImapCommand("a2", command) else fault { return .Err(fault) }
+        const ended = self.ImapCommand("a3", "LOGOUT") else fault { return .Err(fault) }
+        discard ended
+        self.Close()
+        if !strings.StartsWith(result, "OK") {
+            return .Err(kit.AccountsFault("AUTH_FAILED", kit.Tr("The mail server refused the user name or password")))
+        }
+        .Ok(true)
+    }
+
+    fn SmtpReply(self) Result<String, values.Fault> {
+        while true {
+            const line = self.ReadLine() else fault { return .Err(fault) }
+            if cells.Length(line) <= 3 || cells.ByteAt(line, 3) != 45 return .Ok(line)
+        }
+    }
+
+    fn SmtpCommand(self, line String) Result<String, values.Fault> {
+        const done = self.WriteLine(line) else fault { return .Err(fault) }
+        discard done
+        self.SmtpReply()
+    }
+
+    fn SmtpLogin(self, port u16, security String, user String, secret String, mechanism String) Result<bool, values.Fault> {
+        const done = self.ConnectTo(port, security == "tls") else fault { return .Err(fault) }
+        discard done
+        const greeting = self.SmtpReply() else fault { return .Err(fault) }
+        if !strings.StartsWith(greeting, "220") {
+            self.Close()
+            return .Err(kit.AccountsFault("PROTOCOL", i18n.Fill1(kit.Tr("%s is not an SMTP server"), self.Host())))
+        }
+        const hello = self.SmtpCommand("EHLO singularity") else fault { return .Err(fault) }
+        discard hello
+        if security == "starttls" {
+            const ready = self.SmtpCommand("STARTTLS") else fault { return .Err(fault) }
+            if !strings.StartsWith(ready, "220") {
+                self.Close()
+                return .Err(kit.AccountsFault("PROTOCOL", i18n.Fill1(kit.Tr("%s does not offer STARTTLS"), self.Host())))
+            }
+            const secured = self.StartTls() else fault { return .Err(fault) }
+            discard secured
+            const again = self.SmtpCommand("EHLO singularity") else fault { return .Err(fault) }
+            discard again
+        }
+        const command = if mechanism == "oauth2" { "AUTH XOAUTH2 " + bearerAnswer(user, secret) } else { "AUTH PLAIN " + plainAnswer(user, secret) }
+        var reply = self.SmtpCommand(command) else fault { return .Err(fault) }
+        if strings.StartsWith(reply, "334") {
+            const last = self.SmtpCommand("") else fault { return .Err(fault) }
+            reply = last
+        }
+        const ended = self.WriteLine("QUIT") else fault { return .Err(fault) }
+        discard ended
+        self.Close()
+        if !strings.StartsWith(reply, "235") {
+            return .Err(kit.AccountsFault("AUTH_FAILED", kit.Tr("The outgoing mail server refused the user name or password")))
+        }
+        .Ok(true)
+    }
+}
+
+fn bearerAnswer(user String, secret String) String {
+    const mark = cells.CharText(1)
+    values.EncodeBase64(values.OctetsOfText("user=" + user + mark + "auth=Bearer " + secret + mark + mark))
+}
+
+fn plainAnswer(user String, secret String) String {
+    const answer = values.NewOctets(0)
+    answer.AddAll(values.OctetsOfText(user))
+    answer.Add(0)
+    answer.AddAll(values.OctetsOfText(user))
+    answer.Add(0)
+    answer.AddAll(values.OctetsOfText(secret))
+    values.EncodeBase64(answer)
+}
+
+fn NoMailProbe() MailProbe { MailProbe { cell = cells.NullCell<mailProbeData>() } }
+
+fn mailProbeFields() mailProbeData {
+    mailProbeData {
+        stream = streams.NoIOStream()
+        input = streams.NoInputStream()
+        output = streams.NoOutputStream()
+        acceptInvalid = false
+        host = ""
+    }
+}
+
+fn freshMailProbe() MailProbe {
+    MailProbe { cell = cells.NewCell(mailProbeFields()) }
+}
+
+fn NewMailProbe(host String, acceptInvalid bool) MailProbe {
+    const made = freshMailProbe()
+    made.SetHost(strings.Copy(host))
+    made.SetAcceptInvalid(acceptInvalid)
+    made
+}
+
+fn MailProbeQuote(s String) String {
+    return "\"" + values.Replaced(values.Replaced(s, "\\", "\\\\"), "\"", "\\\"") + "\""
+}
+
+fn propertiesBody() String {
+    "<?xml version=\"1.0\" encoding=\"utf-8\"?><d:propfind xmlns:d=\"DAV:\" xmlns:c=\"urn:ietf:params:xml:ns:caldav\" xmlns:a=\"urn:ietf:params:xml:ns:carddav\"><d:prop><d:resourcetype/><d:current-user-principal/><c:calendar-home-set/><a:addressbook-home-set/></d:prop></d:propfind>"
+}
+
+/// Tells if a DAV answer names a home of that kind.
+fn HasHome(xml String, element String) bool {
+    platform.KnownRegex("<([a-zA-Z0-9]+:)?" + element + "[^>]*>\\s*<([a-zA-Z0-9]+:)?href[^>]*>\\s*[^<\\s]", 0).Match(xml).Matches()
+}
+
+fn PrincipalHref(xml String) String {
+    const found = platform.KnownRegex("<([a-zA-Z0-9]+:)?current-user-principal[^>]*>\\s*<([a-zA-Z0-9]+:)?href[^>]*>\\s*([^<\\s]+)", 0).Match(xml)
+    if !found.Matches() return ""
+    cells.OrEmpty(found.Fetch(3))
+}
+
+/// What a DAV server offers.
+struct DavHomes {
+    Calendars bool
+    Contacts bool
+}
+
+fn propfind(http HttpProbe, url String, authorization String, body String) Result<HttpResult, values.Fault> {
+    const headers = cells.TextTable()
+    headers.Set("Depth", "0")
+    http.Request("PROPFIND", url, .Some(strings.Copy(authorization)), .Some("application/xml; charset=utf-8"), .Some(strings.Copy(body)), headers)
+}
+
+/// Asks a server which calendars and contacts it has.
+fn CheckDav(http HttpProbe, url String, authorization String) Result<DavHomes, values.Fault> {
+    var answer = propfind(http, url, authorization, propertiesBody()) else fault { return .Err(fault) }
+    if answer.Status() == 404 || answer.Status() == 405 {
+        const known = appcore.ResolveUri(.Some(strings.Copy(url)), "/.well-known/caldav") else { strings.Copy(url) }
+        const again = propfind(http, known, authorization, propertiesBody()) else fault { return .Err(fault) }
+        answer = again
+    }
+    if answer.Status() == 401 || answer.Status() == 403 return .Err(refusedPassword())
+    if answer.Status() != 207 {
+        return .Err(kit.AccountsFault("PROTOCOL", i18n.Fill1(kit.Tr("The server did not answer as a CalDAV or CardDAV server (HTTP %u)"), format.U32(answer.Status()))))
+    }
+    const body = answer.Body()
+    const calendars = HasHome(body, "calendar-home-set") || strings.Contains(body, "calendar xmlns") || strings.Contains(body, ":calendar/>")
+    const contacts = HasHome(body, "addressbook-home-set") || strings.Contains(body, ":addressbook/>")
+    const principal = PrincipalHref(body)
+    if (calendars && contacts) || principal == "" return .Ok(DavHomes { Calendars = calendars Contacts = contacts })
+    const person = propfind(http, resolved(answer.Url(), principal), authorization, propertiesBody()) else fault { return .Err(fault) }
+    if person.Status() != 207 return .Ok(DavHomes { Calendars = calendars Contacts = contacts })
+    .Ok(DavHomes {
+        Calendars = calendars || HasHome(person.Body(), "calendar-home-set")
+        Contacts = contacts || HasHome(person.Body(), "addressbook-home-set")
+    })
+}
+
+fn refusedPassword() values.Fault { kit.AccountsFault("AUTH_FAILED", kit.Tr("The server refused the user name or password")) }
+
+/// Checks that an address is a WebDAV folder this person can open.
+fn CheckWebdav(http HttpProbe, url String, authorization String) Result<bool, values.Fault> {
+    const answer = propfind(http, url, authorization, "<?xml version=\"1.0\"?><d:propfind xmlns:d=\"DAV:\"><d:prop><d:resourcetype/></d:prop></d:propfind>") else fault { return .Err(fault) }
+    if answer.Status() == 401 || answer.Status() == 403 return .Err(refusedPassword())
+    if answer.Status() != 207 {
+        return .Err(kit.AccountsFault("PROTOCOL", i18n.Fill1(kit.Tr("The server did not answer as a WebDAV server (HTTP %u)"), format.U32(answer.Status()))))
+    }
+    .Ok(true)
+}

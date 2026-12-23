@@ -1,0 +1,82 @@
+package accountskit
+
+import sinty.cells
+import sinty.values
+
+fn answerOf(pasted String, redirect String, expected String) String {
+    const code = ParseRedirect(pasted, redirect, expected) else fault {
+        if IsAccountsFault(fault, "CANCELLED") return "cancelled"
+        if IsAccountsFault(fault, "AUTH_FAILED") return "provider-error"
+        return "invalid"
+    }
+    "code:" + code
+}
+
+fn local() String { "http://127.0.0.1:40263/" }
+
+test "a pasted address gives its code" {
+    expect(answerOf("http://127.0.0.1:40263/?state=S1&code=4%2F0Ab&scope=email", local(), "S1") == "code:4/0Ab")
+    expect(answerOf("  127.0.0.1:40263/?code=abc&state=S1  ", local(), "S1") == "code:abc")
+    expect(answerOf("http://localhost:40263/?state=S1&code=abc", local(), "S1") == "code:abc")
+    expect(answerOf("http://localhost:5555/?state=S1&code=x", "http://localhost:5555/", "S1") == "code:x")
+}
+
+test "an address of another sign-in is refused" {
+    for pasted in [
+        "http://127.0.0.1:40263/?state=OTHER&code=abc",
+        "http://127.0.0.1:40263/?code=abc",
+        "http://127.0.0.1:40263/?state=S1",
+        "http://127.0.0.1:40264/?state=S1&code=abc",
+        "https://evil.example/?state=S1&code=abc",
+        "http://127.0.0.1:40263/other?state=S1&code=abc",
+        "http://127.0.0.1:40263/",
+        "not an address at all"
+    ] { expect(answerOf(pasted, local(), "S1") == "invalid") }
+    expect(answerOf("http://127.0.0.1:40263/?state=S1&error=access_denied", local(), "S1") == "cancelled")
+    expect(answerOf("http://127.0.0.1:40263/?state=S1&error=server_error", local(), "S1") == "provider-error")
+}
+
+test "only pages of this computer end a sign-in" {
+    const back = "http://127.0.0.1:44957/"
+    expect(IsRedirect("http://127.0.0.1:44957/?state=a&code=b", back))
+    expect(IsRedirect("http://localhost:44957/?code=b", back))
+    expect(IsRedirect("http://[::1]:44957/?code=b", back))
+    expect(!IsRedirect("http://127.0.0.1:44958/?code=b", back))
+    expect(!IsRedirect("http://127.0.0.1:44957/other?code=b", back))
+    expect(!IsRedirect("https://127.0.0.1:44957/?code=b", back))
+    expect(!IsRedirect("https://accounts.google.com/o/oauth2/v2/auth?redirect_uri=http%3A%2F%2F127.0.0.1%3A44957%2F", back))
+    expect(!IsRedirect("http://evil.example:44957/?code=b", "http://evil.example:44957/"))
+    expect(!IsRedirect("garbage", back))
+    expect(RedirectOf("https://accounts.google.com/o/oauth2/v2/auth?client_id=x&redirect_uri=http%3A%2F%2F127.0.0.1%3A44957%2F&state=s") == back)
+    expect(RedirectOf("https://cloud.example/login/v2/flow/abc") == "")
+}
+
+test "pages that refuse this window are told apart" {
+    const problem = Base64url(values.OctetsOfText("Error 403: disallowed_useragent"))
+    expect(IsBlocked("https://accounts.google.com/signin/oauth/error?authError=" + problem + "&client_id=x"))
+    expect(IsBlocked("https://accounts.google.com/signin/oauth/error?error=disallowed_useragent"))
+    expect(IsBlocked("https://accounts.google.com/v3/signin/rejected?continue=x"))
+    expect(!IsBlocked("https://accounts.google.com/o/oauth2/v2/auth?client_id=x&scope=email"))
+}
+
+test "the error of a Microsoft page reaches the service" {
+    expect(IsMicrosoftLogin("https://login.microsoftonline.com/contoso.onmicrosoft.com/oauth2/v2.0/authorize?x=1"))
+    expect(IsMicrosoftLogin("https://login.live.com/oauth20_authorize.srf"))
+    expect(!IsMicrosoftLogin("https://evil.example/login.microsoftonline.com"))
+    const page = "Sign in\nSorry, but we're having trouble signing you in.\nAADSTS700016: Application with identifier 'abc' was not found in the directory 'Contoso'.\nTroubleshooting details"
+    expect(ProviderError(page) == "AADSTS700016: Application with identifier 'abc' was not found in the directory 'Contoso'.")
+    expect(ProviderError("Pick an account\nUse another account") == "")
+    const url = "https://login.microsoftonline.com/common/oauth2/v2.0/authorize?client_id=x&redirect_uri=http%3A%2F%2Flocalhost%3A5555%2F&state=S9&scope=openid"
+    const answer = ErrorAnswer(url, "AADSTS65001: The user or administrator has not consented")
+    expect(IsRedirect(answer, "http://localhost:5555/"))
+    expect(answerOf(answer, "http://localhost:5555/", "S9") == "provider-error")
+    expect(ErrorAnswer("https://login.microsoftonline.com/common/oauth2/v2.0/authorize?client_id=x", "e") == "")
+}
+
+test "tokens are safe in addresses" {
+    const token = RandomToken(48)
+    expect(cells.Length(token) == 64)
+    expect(cells.IndexOf(token, "+", 0) < 0 && cells.IndexOf(token, "/", 0) < 0 && cells.IndexOf(token, "=", 0) < 0)
+    expect(token != RandomToken(48))
+    expect(BytesText(Base64urlDecode("aGk")) == "hi")
+}

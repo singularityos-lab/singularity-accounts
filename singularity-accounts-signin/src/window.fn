@@ -1,0 +1,362 @@
+package main
+
+import accountskit as kit
+import sinty
+import sinty.appcore
+import sinty.cells
+import sinty.i18n
+import sinty.values
+import sinty.webview
+import sit
+import sit.gio as gio
+import std.text
+
+fn accountsName() String { "dev.sinty.Accounts" }
+
+fn accountsPath() String { "/dev/sinty/Accounts" }
+
+/// The sign-in a window is opened for.
+struct SignInRequest {
+    FlowId String
+    Url String
+    ProviderName String
+    ProviderIcon String
+
+    fn Clone(self) SignInRequest {
+        SignInRequest {
+            FlowId = text.Copy(self.FlowId)
+            Url = text.Copy(self.Url)
+            ProviderName = text.Copy(self.ProviderName)
+            ProviderIcon = text.Copy(self.ProviderIcon)
+        }
+    }
+
+    /// The caller waits for the answer on the address itself, without the accounts service.
+    fn IsLocal(self) bool { self.FlowId == "" }
+}
+
+/// How the sign-in ended for the caller of the program.
+enum SignInOutcome {
+    Usual
+    Cancelled
+    Browser
+}
+
+/// Removes the bus name of an error of the accounts service from its text.
+fn StripError(message String) String {
+    const at = cells.IndexOf(message, "dev.sinty.Accounts.Error.", 0)
+    if at < 0 return text.Copy(message)
+    const colon = cells.IndexOf(message, ": ", at)
+    if colon < 0 return text.Copy(message)
+    cells.Substring(message, colon + 2, -1)
+}
+
+/// What happens to a page the web view is about to open.
+enum PageStep {
+    Show
+    /// The answer reaches the local caller as an ordinary page.
+    Answer
+    HandOver
+    Blocked
+    SameWindow
+}
+
+fn PageStepOf(uri String, redirect String, isLocal bool, isNewWindow bool) PageStep {
+    if redirect != "" && kit.IsRedirect(uri, redirect) return if isLocal { .Answer } else { .HandOver }
+    if kit.IsBlocked(uri) return .Blocked
+    if isNewWindow return .SameWindow
+    .Show
+}
+
+/// The window that shows the sign-in page of a provider.
+struct SignInWindow {
+    base sinty.AppWindow
+    request SignInRequest
+    redirect String
+    page webview.WebView
+    stack sit.Stack
+    status sinty.StatusPage
+    lock sit.Image
+    host sit.Label
+    handedOver values.Var<bool>
+    done values.Var<bool>
+    outcome values.Var<SignInOutcome>
+
+    fn Clone(self) SignInWindow {
+        SignInWindow {
+            base = self.base
+            request = self.request.Clone()
+            redirect = text.Copy(self.redirect)
+            page = self.page
+            stack = self.stack
+            status = self.status
+            lock = self.lock
+            host = self.host
+            handedOver = self.handedOver.Clone()
+            done = self.done.Clone()
+            outcome = self.outcome.Clone()
+        }
+    }
+
+    fn Present(self) void { self.base.Present() }
+
+    fn listen(self) void {
+        const deciding = self.Clone()
+        discard self.page.OnPolicy(fn(request webview.WebPolicyRequest) webview.WebPolicy capture($deciding) { deciding.decide(request) })
+        const addressed = self.Clone()
+        discard self.page.OnChanged("uri", fn() void capture($addressed) { addressed.updateAddress() })
+        const loading = self.Clone()
+        discard self.page.OnLoad(fn(event webview.WebLoadEvent) void capture($loading) {
+            match event {
+                Finished: loading.finished()
+                _: {}
+            }
+        })
+        const failing = self.Clone()
+        discard self.page.OnLoadFailed(fn(problem webview.WebLoadError) bool capture($failing) {
+            if failing.handedOver.Get() || problem.IsCancelled() || problem.IsInterrupted() return false
+            failing.showStatus("network-error", kit.Tr("Can't Open the Sign-In Page"), problem.Message, true)
+            true
+        })
+        const closing = self.Clone()
+        discard self.base.Window.OnCloseRequest(fn() bool capture($closing) {
+            if !closing.done.Get() { closing.cancelFlow() }
+            false
+        })
+    }
+
+    fn finished(self) void {
+        if self.request.IsLocal() && self.handedOver.Get() {
+            self.done.Set(true)
+            self.base.Window.Close()
+            return
+        }
+        const uri = self.page.Uri()
+        if !self.handedOver.Get() && uri != "" && kit.IsMicrosoftLogin(uri) { self.checkProviderError() }
+    }
+
+    fn followBus(self) void {
+        const bus = sinty.SessionBus() else problem {
+            self.showStatus("dialog-error", kit.Tr("Online Accounts Unavailable"), problem, false)
+            return
+        }
+        const owner = self.Clone()
+        discard bus.Subscribe(accountsName(), accountsName(), "SignInFinished", accountsPath(), "", fn(sender String, parameters sinty.Variant) void capture($owner) {
+            discard sender
+            if parameters.At(0).Text() != owner.request.FlowId return
+            owner.done.Set(true)
+            const problem = parameters.At(2).Text()
+            if problem == "" { owner.base.Window.Close() } else { owner.showStatus("dialog-error", kit.Tr("Sign-In Failed"), problem, false) }
+        })
+    }
+
+    fn updateAddress(self) void {
+        const now = self.page.Uri()
+        const uri = if now != "" { now } else { text.Copy(self.request.Url) }
+        const parsed = appcore.ParseUri(uri) else {
+            self.host.SetLabel(uri)
+            return
+        }
+        const name = cells.OrEmpty(parsed.GetHost())
+        self.host.SetLabel(if name != "" { text.Copy(name) } else { text.Copy(uri) })
+        const secure = parsed.GetScheme() == "https"
+        self.lock.SetFromIconName(if secure { "channel-secure-symbolic" } else { "channel-insecure-symbolic" })
+        self.host.SetTooltipText(if secure { i18n.Fill1(kit.Tr("Secure connection to %s"), name) } else { kit.Tr("Not a secure connection") })
+    }
+
+    fn decide(self, request webview.WebPolicyRequest) webview.WebPolicy {
+        const fresh = match request.Kind {
+            Navigation: false
+            NewWindow: true
+            Response: { return .Undecided }
+        }
+        const uri = request.Navigation.Uri
+        match PageStepOf(uri, self.redirect, self.request.IsLocal(), fresh) {
+            Show: .Undecided
+            Answer: {
+                self.handedOver.Set(true)
+                .Undecided
+            }
+            HandOver: {
+                self.handOver(uri)
+                .Ignore
+            }
+            Blocked: {
+                self.showBlocked()
+                .Ignore
+            }
+            SameWindow: {
+                self.page.Load(uri)
+                .Ignore
+            }
+        }
+    }
+
+    fn checkProviderError(self) void {
+        const owner = self.Clone()
+        self.page.Evaluate("document.body ? document.body.innerText : ''", .None, fn(result webview.WebResult) void capture($owner) {
+            if !result.Error.IsNone() return
+            const message = kit.ProviderError(result.Value.Text)
+            if message == "" || owner.handedOver.Get() return
+            const answer = kit.ErrorAnswer(owner.request.Url, message)
+            if answer == "" {
+                owner.showStatus("dialog-error", kit.Tr("Sign-In Failed"), message, false)
+                return
+            }
+            if owner.request.IsLocal() { owner.page.Load(answer) } else { owner.handOver(answer) }
+        })
+    }
+
+    fn handOver(self, uri String) void {
+        if self.handedOver.Get() return
+        self.handedOver.Set(true)
+        self.showStatus(self.request.ProviderIcon, kit.Tr("Finishing Sign-In"), i18n.Fill1(kit.Tr("Checking the answer from %s."), self.request.ProviderName), false)
+        const bus = sinty.SessionBus() else problem {
+            self.refused(problem)
+            return
+        }
+        const owner = self.Clone()
+        bus.CallWith(accountsName(), accountsPath(), accountsName(), "CompleteSignIn",
+            sinty.VariantTuple2(sinty.VariantText(self.request.FlowId), sinty.VariantText(uri)), 0, -1,
+            fn(reply Option<sinty.Variant>, problem String) void capture($owner) {
+                if reply.IsNone() { owner.refused(problem) }
+            })
+    }
+
+    fn refused(self, problem String) void {
+        self.done.Set(true)
+        self.showStatus("dialog-error", kit.Tr("Sign-In Failed"), StripError(problem), false)
+    }
+
+    fn choices(self) sit.Box {
+        const row = sit.NewBox(.Horizontal, 12)
+        row.SetHalign(.Center)
+        row
+    }
+
+    fn choice(self, row sit.Box, label String, $chosen fn(SignInWindow) void) sit.Button {
+        const button = sit.NewButtonWithLabel(label)
+        button.AddCssClass("pill")
+        const owner = self.Clone()
+        discard button.OnClicked(fn() void capture($owner, $chosen) { chosen(owner) })
+        row.Append(button)
+        button
+    }
+
+    fn showBlocked(self) void {
+        const name = self.request.ProviderName
+        self.status.SetIconName(self.request.ProviderIcon)
+        self.status.SetTitle(i18n.Fill1(kit.Tr("Use Your Browser for %s"), name))
+        self.status.SetDescription(i18n.Fill1(kit.Tr("%s does not allow signing in from this window. Continue in your browser; if it shows an error page after you approve, copy its address into Settings."), name))
+        const row = self.choices()
+        discard self.choice(row, kit.Tr("Cancel"), fn(owner SignInWindow) void { owner.CancelAndClose() })
+        const browser = self.choice(row, kit.Tr("Open in Your Browser"), fn(owner SignInWindow) void { owner.openBrowser() })
+        browser.AddCssClass("suggested-action")
+        self.status.SetChild(.Some(row.AsWidget()))
+        self.stack.SetVisibleChildName("status")
+    }
+
+    fn openBrowser(self) void {
+        match gio.AppInfoLaunchDefaultForUri(self.request.Url, gio.NoLaunchContext()) {
+            Ok: {}
+            Err(problem): values.Warn("cannot open the browser: " + problem.Message)
+        }
+        self.done.Set(true)
+        self.outcome.Set(.Browser)
+        self.base.Window.Close()
+    }
+
+    fn showStatus(self, icon String, title String, description String, canRetry bool) void {
+        self.status.SetIconName(icon)
+        self.status.SetTitle(title)
+        self.status.SetDescription(description)
+        const row = self.choices()
+        if canRetry {
+            discard self.choice(row, kit.Tr("Try Again"), fn(owner SignInWindow) void {
+                owner.stack.SetVisibleChildName("web")
+                owner.page.Load(owner.request.Url)
+            })
+        }
+        if self.done.Get() || canRetry { discard self.choice(row, kit.Tr("Close"), fn(owner SignInWindow) void { owner.base.Window.Close() }) }
+        self.status.SetChild(.Some(row.AsWidget()))
+        self.stack.SetVisibleChildName("status")
+    }
+
+    fn cancelFlow(self) void {
+        if self.done.Get() return
+        self.done.Set(true)
+        if self.request.IsLocal() {
+            self.outcome.Set(.Cancelled)
+            return
+        }
+        const bus = sinty.SessionBus() else { return }
+        bus.CallWith(accountsName(), accountsPath(), accountsName(), "CancelSignIn", sinty.VariantTuple1(sinty.VariantText(self.request.FlowId)), 0, -1,
+            fn(reply Option<sinty.Variant>, problem String) void {
+                discard reply
+                discard problem
+            })
+    }
+
+    fn CancelAndClose(self) void {
+        self.cancelFlow()
+        self.base.Window.Close()
+    }
+}
+
+/// The web view of a sign-in: it keeps nothing after the window closes.
+fn privatePage() webview.WebView {
+    var options = webview.NewWebViewOptions()
+    options.Session = webview.NewEphemeralWebSession()
+    const page = webview.NewWebViewWith(options)
+    const settings = page.Settings()
+    settings.SetUserAgent("Singularity", "1.0")
+    settings.SetFlag("enable-developer-extras", false)
+    settings.SetFlag("javascript-can-open-windows-automatically", false)
+    page
+}
+
+/// Builds the window and opens the page; the bubble Cancel posts cancelCode.
+fn NewSignInWindow(host sinty.AppHost, request SignInRequest, outcome values.Var<SignInOutcome>, cancelCode u64) SignInWindow {
+    const base = host.NewWindow(i18n.Fill1(kit.Tr("Sign In to %s"), request.ProviderName), 520, 720)
+    const address = sit.NewBox(.Horizontal, 6)
+    const lock = sit.NewImageFromIconName("channel-secure-symbolic")
+    lock.SetPixelSize(12)
+    address.Append(lock)
+    const name = sit.NewLabel("")
+    name.SetEllipsize(.Middle)
+    name.SetMaxWidthChars(32)
+    address.Append(name)
+    address.AddCssClass("singularity-hover-label")
+    base.AddBubbleWidget(address)
+    discard base.AddBubbleText(kit.Tr("Cancel"), host.Emitter(), cancelCode)
+    const page = privatePage()
+    page.SetHexpand(true)
+    page.SetVexpand(true)
+    sinty.ApplyViewEdge(page)
+    const status = sinty.NewStatusPage("", "", "")
+    const stack = sit.NewStack()
+    stack.SetTransitionType(.Crossfade)
+    discard stack.AddNamed(page, "web")
+    discard stack.AddNamed(status.Root, "status")
+    const edge = sit.NewBox(.Vertical, 0)
+    edge.Append(stack)
+    base.SetContent(edge)
+    const window = SignInWindow {
+        base = base
+        request = request.Clone()
+        redirect = kit.RedirectOf(request.Url)
+        page = page
+        stack = stack
+        status = status
+        lock = lock
+        host = name
+        handedOver = values.NewFlagVar(false)
+        done = values.NewFlagVar(false)
+        outcome = outcome.Clone()
+    }
+    window.listen()
+    if !request.IsLocal() { window.followBus() }
+    page.Load(request.Url)
+    window.updateAddress()
+    window
+}

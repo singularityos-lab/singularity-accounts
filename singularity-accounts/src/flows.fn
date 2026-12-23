@@ -1,0 +1,605 @@
+package main
+
+import accountskit as kit
+import sinty.appcore
+import sinty.cells
+import sinty.fibers
+import sinty.i18n
+import sinty.jsondoc
+import sinty.values
+import sit
+import std.format
+import std.text as strings
+
+struct signInFlowCompleted {
+    result SignInResult
+    errorMessage String
+}
+
+struct signInResultData {
+    identity String
+    displayName String
+    server String
+    loginName String
+    secret String
+    tokens TokenSet
+}
+
+struct SignInResult implements cells.Handle<SignInResult> {
+    cell cells.Cell<signInResultData>
+
+    fn Clone(self) SignInResult { SignInResult { cell = self.cell.Clone() } }
+
+    fn Same(self, other SignInResult) bool { self.cell.Same(other.cell) }
+
+    fn IsNull(self) bool { self.cell.IsNull() }
+
+    fn Identity(self) String { cells.Read(self.cell, fn(data signInResultData) String { strings.Copy(data.identity) }) }
+
+    fn SetIdentity(self, value String) void { self.cell.Edit(fn(&data signInResultData) void capture(value) { data.identity = strings.Copy(value) }) }
+
+    fn DisplayName(self) String { cells.Read(self.cell, fn(data signInResultData) String { strings.Copy(data.displayName) }) }
+
+    fn SetDisplayName(self, value String) void { self.cell.Edit(fn(&data signInResultData) void capture(value) { data.displayName = strings.Copy(value) }) }
+
+    fn Server(self) String { cells.Read(self.cell, fn(data signInResultData) String { strings.Copy(data.server) }) }
+
+    fn SetServer(self, value String) void { self.cell.Edit(fn(&data signInResultData) void capture(value) { data.server = strings.Copy(value) }) }
+
+    fn LoginName(self) String { cells.Read(self.cell, fn(data signInResultData) String { strings.Copy(data.loginName) }) }
+
+    fn SetLoginName(self, value String) void { self.cell.Edit(fn(&data signInResultData) void capture(value) { data.loginName = strings.Copy(value) }) }
+
+    fn Secret(self) String { cells.Read(self.cell, fn(data signInResultData) String { strings.Copy(data.secret) }) }
+
+    fn SetSecret(self, value String) void { self.cell.Edit(fn(&data signInResultData) void capture(value) { data.secret = strings.Copy(value) }) }
+
+    fn Tokens(self) TokenSet { cells.Read(self.cell, fn(data signInResultData) TokenSet { data.tokens.Clone() }) }
+
+    fn SetTokens(self, value TokenSet) void { self.cell.Edit(fn(&data signInResultData) void capture(value) { data.tokens = value.Clone() }) }
+}
+
+fn NoSignInResult() SignInResult { SignInResult { cell = cells.NullCell<signInResultData>() } }
+
+fn signInResultFields() signInResultData {
+    signInResultData {
+        identity = ""
+        displayName = ""
+        server = ""
+        loginName = ""
+        secret = ""
+        tokens = NoTokenSet()
+    }
+}
+
+fn freshSignInResult() SignInResult {
+    SignInResult { cell = cells.NewCell(signInResultFields()) }
+}
+
+fn NewSignInResult() SignInResult {
+    const made = freshSignInResult()
+    made
+}
+
+struct signInFlowData {
+    finished bool
+    timeoutId u32
+    id String
+    provider String
+    reauthId String
+    completedEvent cells.Signal<signInFlowCompleted>
+}
+
+enum signInFlowSort {
+    Plain
+    OAuthFlow(cells.Cell<oAuthFlowData>)
+    NextcloudFlow(cells.Cell<nextcloudFlowData>)
+}
+
+methods signInFlowSort {
+    fn Clone(self) signInFlowSort {
+        match self {
+            Plain: .Plain
+            OAuthFlow(held): .OAuthFlow(held.Clone())
+            NextcloudFlow(held): .NextcloudFlow(held.Clone())
+        }
+    }
+
+    fn asOAuthFlow(self, node SignInFlow) OAuthFlow {
+        match self {
+            OAuthFlow(held): OAuthFlow { base = node.Clone() cell = held.Clone() }
+            _: NoOAuthFlow()
+        }
+    }
+
+    fn isOAuthFlow(self) bool {
+        match self {
+            OAuthFlow(_held): true
+            _: false
+        }
+    }
+
+    fn asNextcloudFlow(self, node SignInFlow) NextcloudFlow {
+        match self {
+            NextcloudFlow(held): NextcloudFlow { base = node.Clone() cell = held.Clone() }
+            _: NoNextcloudFlow()
+        }
+    }
+
+    fn isNextcloudFlow(self) bool {
+        match self {
+            NextcloudFlow(_held): true
+            _: false
+        }
+    }
+}
+
+struct SignInFlow implements cells.Handle<SignInFlow> {
+    cell cells.Cell<signInFlowData>
+    sort signInFlowSort
+
+    fn Clone(self) SignInFlow { SignInFlow { cell = self.cell.Clone() sort = self.sort.Clone() } }
+
+    fn Same(self, other SignInFlow) bool { self.cell.Same(other.cell) }
+
+    fn IsNull(self) bool { self.cell.IsNull() }
+
+    fn Finished(self) bool { cells.Read(self.cell, fn(data signInFlowData) bool { data.finished }) }
+
+    fn SetFinished(self, value bool) void { self.cell.Edit(fn(&data signInFlowData) void capture(value) { data.finished = value }) }
+
+    fn TimeoutId(self) u32 { cells.Read(self.cell, fn(data signInFlowData) u32 { data.timeoutId }) }
+
+    fn SetTimeoutId(self, value u32) void { self.cell.Edit(fn(&data signInFlowData) void capture(value) { data.timeoutId = value }) }
+
+    fn IdValue(self) String { cells.Read(self.cell, fn(data signInFlowData) String { strings.Copy(data.id) }) }
+
+    fn SetIdValue(self, value String) void { self.cell.Edit(fn(&data signInFlowData) void capture(value) { data.id = strings.Copy(value) }) }
+
+    fn Provider(self) String { cells.Read(self.cell, fn(data signInFlowData) String { strings.Copy(data.provider) }) }
+
+    fn SetProvider(self, value String) void { self.cell.Edit(fn(&data signInFlowData) void capture(value) { data.provider = strings.Copy(value) }) }
+
+    fn ReauthId(self) String { cells.Read(self.cell, fn(data signInFlowData) String { strings.Copy(data.reauthId) }) }
+
+    fn SetReauthId(self, value String) void { self.cell.Edit(fn(&data signInFlowData) void capture(value) { data.reauthId = strings.Copy(value) }) }
+
+    fn OnCompleted(self, $handler fn(SignInResult, String) void) u64 { cells.Read(self.cell, fn(data signInFlowData) cells.Signal<signInFlowCompleted> { data.completedEvent.Clone() }).Connect(fn(value signInFlowCompleted) void capture($handler) { handler(value.result, value.errorMessage) }) }
+
+    fn EmitCompleted(self, result SignInResult, errorMessage String) void { cells.Read(self.cell, fn(data signInFlowData) cells.Signal<signInFlowCompleted> { data.completedEvent.Clone() }).Emit(signInFlowCompleted { result = result.Clone() errorMessage = strings.Copy(errorMessage) }) }
+
+    fn ForgetCompleted(self, id u64) void { cells.Read(self.cell, fn(data signInFlowData) cells.Signal<signInFlowCompleted> { data.completedEvent.Clone() }).Disconnect(id) }
+
+    fn DisconnectHandler(self, id u64) void {
+        cells.Read(self.cell, fn(data signInFlowData) cells.Signal<signInFlowCompleted> { data.completedEvent.Clone() }).Disconnect(id)
+    }
+
+    fn Start(self) Result<String, values.Fault> {
+        if self.IsNextcloudFlow() return self.AsNextcloudFlow().Start()
+        if self.IsOAuthFlow() return self.AsOAuthFlow().Start()
+        panic("abstract")
+    }
+
+    fn Stop(self) void {
+        if self.IsNextcloudFlow() {
+            self.AsNextcloudFlow().Stop()
+            return
+        }
+        if self.IsOAuthFlow() {
+            self.AsOAuthFlow().Stop()
+            return
+        }
+        self.ownStop()
+    }
+
+    fn ownStop(self) void {
+    }
+
+    fn ArmTimeout(self, seconds u32) void {
+        const owner = self.Clone()
+        self.SetTimeoutId(sit.AddTimeoutSeconds(0, seconds, fn() bool capture($owner) {
+            owner.SetTimeoutId(0)
+            owner.Finish(NoSignInResult(), kit.Tr("Sign-in timed out. Try again."))
+            return false
+        }))
+    }
+
+    fn Finish(self, result SignInResult, errorMessage String) void {
+        if self.Finished() return
+        self.SetFinished(true)
+        if self.TimeoutId() != 0 {
+            discard sit.RemoveSource(self.TimeoutId())
+        }
+        self.SetTimeoutId(0)
+        self.Stop()
+        self.EmitCompleted(result, errorMessage)
+    }
+
+    fn Cancel(self) void {
+        self.Finish(NoSignInResult(), kit.Tr("The sign-in was cancelled."))
+    }
+
+    fn AsOAuthFlow(self) OAuthFlow { self.sort.asOAuthFlow(self) }
+
+    fn IsOAuthFlow(self) bool { self.sort.isOAuthFlow() }
+
+    fn AsNextcloudFlow(self) NextcloudFlow { self.sort.asNextcloudFlow(self) }
+
+    fn IsNextcloudFlow(self) bool { self.sort.isNextcloudFlow() }
+}
+
+fn NoSignInFlow() SignInFlow { SignInFlow { cell = cells.NullCell<signInFlowData>() sort = .Plain } }
+
+fn signInFlowFields() signInFlowData {
+    signInFlowData {
+        finished = false
+        timeoutId = 0
+        id = ""
+        provider = ""
+        reauthId = ""
+        completedEvent = cells.NewSignal<signInFlowCompleted>()
+    }
+}
+
+struct oAuthFlowData {
+    server appcore.HttpServer
+    stateValue String
+    verifier String
+    redirectUri String
+    answered bool
+    client OAuthClient
+    capabilities cells.List<String>
+    acr String
+}
+
+struct OAuthFlow implements cells.Handle<OAuthFlow> {
+    base SignInFlow
+    cell cells.Cell<oAuthFlowData>
+
+    fn Clone(self) OAuthFlow { OAuthFlow { base = self.base.Clone() cell = self.cell.Clone() } }
+
+    fn Same(self, other OAuthFlow) bool { self.cell.Same(other.cell) }
+
+    fn IsNull(self) bool { self.cell.IsNull() }
+
+    fn Server(self) appcore.HttpServer { cells.Read(self.cell, fn(data oAuthFlowData) appcore.HttpServer { data.server.Clone() }) }
+
+    fn SetServer(self, value appcore.HttpServer) void { self.cell.Edit(fn(&data oAuthFlowData) void capture(value) { data.server = value.Clone() }) }
+
+    fn State(self) String { cells.Read(self.cell, fn(data oAuthFlowData) String { strings.Copy(data.stateValue) }) }
+
+    fn SetState(self, value String) void { self.cell.Edit(fn(&data oAuthFlowData) void capture(value) { data.stateValue = strings.Copy(value) }) }
+
+    fn Verifier(self) String { cells.Read(self.cell, fn(data oAuthFlowData) String { strings.Copy(data.verifier) }) }
+
+    fn SetVerifier(self, value String) void { self.cell.Edit(fn(&data oAuthFlowData) void capture(value) { data.verifier = strings.Copy(value) }) }
+
+    fn RedirectUri(self) String { cells.Read(self.cell, fn(data oAuthFlowData) String { strings.Copy(data.redirectUri) }) }
+
+    fn SetRedirectUri(self, value String) void { self.cell.Edit(fn(&data oAuthFlowData) void capture(value) { data.redirectUri = strings.Copy(value) }) }
+
+    fn Answered(self) bool { cells.Read(self.cell, fn(data oAuthFlowData) bool { data.answered }) }
+
+    fn SetAnswered(self, value bool) void { self.cell.Edit(fn(&data oAuthFlowData) void capture(value) { data.answered = value }) }
+
+    fn Client(self) OAuthClient { cells.Read(self.cell, fn(data oAuthFlowData) OAuthClient { data.client.Clone() }) }
+
+    fn SetClient(self, value OAuthClient) void { self.cell.Edit(fn(&data oAuthFlowData) void capture(value) { data.client = value.Clone() }) }
+
+    fn Capabilities(self) cells.List<String> { cells.Read(self.cell, fn(data oAuthFlowData) cells.List<String> { data.capabilities.Clone() }) }
+
+    fn SetCapabilities(self, value cells.List<String>) void { self.cell.Edit(fn(&data oAuthFlowData) void capture(value) { data.capabilities = value.Clone() }) }
+
+    fn Acr(self) String { cells.Read(self.cell, fn(data oAuthFlowData) String { strings.Copy(data.acr) }) }
+
+    fn SetAcr(self, value String) void { self.cell.Edit(fn(&data oAuthFlowData) void capture(value) { data.acr = strings.Copy(value) }) }
+
+    fn Stop(self) void {
+        const server = self.Server()
+        if server.IsNull() return
+        self.SetServer(appcore.NoHttpServer())
+        discard sit.AddTimeoutSeconds(0, 2, fn() bool capture($server) {
+            server.Disconnect()
+            false
+        })
+    }
+
+    fn BuildAuthorizeUrl(self) String {
+        const sb = cells.NewWriterWith(self.Client().AuthUri())
+        sb.Append(if strings.Contains(self.Client().AuthUri(), "?") { "&" } else { "?" })
+        const p = cells.TextTable()
+        p.Set("client_id", self.Client().ClientId())
+        p.Set("redirect_uri", self.RedirectUri())
+        p.Set("response_type", "code")
+        p.Set("scope", ConsentScopes(self.base.Provider(), self.Capabilities()))
+        p.Set("state", self.State())
+        p.Set("code_challenge", ChallengeOf(self.Verifier()))
+        p.Set("code_challenge_method", "S256")
+        match self.base.Provider() {
+            "google": {
+                p.Set("access_type", "offline")
+                p.Set("prompt", "consent")
+                p.Set("include_granted_scopes", "true")
+            }
+            "spotify": p.Set("show_dialog", "true")
+            "sinty": { if self.Acr() != "" { p.Set("acr_values", self.Acr()) } }
+            _: {
+                p.Set("response_mode", "query")
+                p.Set("prompt", "select_account")
+            }
+        }
+        sb.Append(TokenClientForm(p))
+        return sb.Text()
+    }
+
+    fn Start(self) Result<String, values.Fault> {
+        if !self.Client().Configured() {
+            return .Err(kit.AccountsFault("NOT_CONFIGURED", i18n.Fill1(kit.Tr("This system has no registration for %s sign-in"), self.base.Provider())))
+        }
+        self.SetState(kit.RandomToken(16))
+        self.SetVerifier(NewVerifier())
+        const server = appcore.NewHttpServer("Singularity")
+        self.SetServer(server)
+        const owner = self.Clone()
+        server.AddHandler("", fn(message appcore.ServerMessage, path String, query cells.Map<String, String>) void capture($owner) { owner.Handle(message, path, query) })
+        const provider = self.base.Provider()
+        const fixedPort = if provider == "spotify" { SpotifyPort(self.Client()) } else { 0 }
+        const listening = server.ListenLocal(portOf(fixedPort), false) else fault {
+            if fixedPort != 0 {
+                return .Err(kit.AccountsFault("UNAVAILABLE", i18n.Fill1(kit.Tr("Port %u is in use by another program. Close it and sign in again."), format.U32(fixedPort))))
+            }
+            return .Err(kit.AccountsFault("UNAVAILABLE", i18n.Fill1(kit.Tr("Can't start the sign-in listener: %s"), fault.Message)))
+        }
+        discard listening
+        var port u32 = 0
+        for address in server.GetUris().Items() { port = values.UintOfI32(address.GetPort()) }
+        if fixedPort == 0 { discard server.ListenLocal(portOf(port), true) }
+        self.SetRedirectUri(match provider {
+            "microsoft": "http://localhost:" + format.U32(port) + "/"
+            "spotify": SpotifyRedirect(port)
+            _: "http://127.0.0.1:" + format.U32(port) + "/"
+        })
+        self.base.ArmTimeout(600)
+        return .Ok(self.BuildAuthorizeUrl())
+    }
+
+    fn Respond(self, message appcore.ServerMessage, status u32, title String, detail String) void {
+        message.SetStatus(status)
+        message.SetResponse("text/html; charset=utf-8", values.OctetsOfText(OAuthFlowPage(title, detail)))
+    }
+
+    fn Handle(self, msg appcore.ServerMessage, path String, query cells.Map<String, String>) void {
+        if (path != "/" && path != SpotifyCallback()) || query.IsNull() || self.Answered() {
+            self.Respond(msg, 404, kit.Tr("Not Found"), "")
+            return
+        }
+        if !cells.IsText(query.Get("state"), self.State()) {
+            self.Respond(msg, 400, kit.Tr("Sign-In Failed"), kit.Tr("The reply belongs to another sign-in. Start again from Settings."))
+            return
+        }
+        self.SetAnswered(true)
+        if query.Has("error") {
+            const problem = query.At("error")
+            self.Respond(msg, 200, kit.Tr("Sign-In Cancelled"), kit.Tr("Signed in. Close this tab."))
+            const told = cells.Or(query.Get("error_description"), problem)
+            self.base.Finish(NoSignInResult(), if problem == "access_denied" { kit.Tr("Access was not granted.") } else { i18n.Fill1(kit.Tr("The provider reported an error: %s"), told) })
+            return
+        }
+        if !query.Has("code") {
+            self.Respond(msg, 400, kit.Tr("Sign-In Failed"), kit.Tr("The provider sent no authorization code."))
+            self.base.Finish(NoSignInResult(), kit.Tr("The provider sent no authorization code."))
+            return
+        }
+        self.Respond(msg, 200, kit.Tr("Signed In"), kit.Tr("Signed in. Close this tab."))
+        self.beginExchange(query.At("code"))
+    }
+
+    fn beginExchange(self, code String) void {
+        const owner = self.Clone()
+        const taken = strings.Copy(code)
+        fibers.Start(fn() void capture($owner, $taken) { owner.Exchange(taken) })
+    }
+
+    fn CompleteFromAddress(self, pasted String) Result<bool, values.Fault> {
+        if self.Answered() || self.base.Finished() return .Err(kit.AccountsFault("INVALID", kit.Tr("This sign-in has already finished")))
+        const code = kit.ParseRedirect(pasted, self.RedirectUri(), self.State()) else fault { return .Err(fault) }
+        self.SetAnswered(true)
+        self.beginExchange(code)
+        .Ok(true)
+    }
+
+    fn Exchange(self, code String) void {
+        const result = self.exchanged(code) else fault {
+            self.base.Finish(NoSignInResult(), fault.Message)
+            return
+        }
+        self.base.Finish(result, "")
+    }
+
+    fn exchanged(self, code String) Result<SignInResult, values.Fault> {
+        const client = self.Client()
+        const provider = self.base.Provider()
+        const tokens = NewTokenClient().ExchangeCode(client, code, self.RedirectUri(), self.Verifier()) else fault { return .Err(fault) }
+        if tokens.RefreshToken() == "" return .Err(kit.AccountsFault("PROTOCOL", kit.Tr("The provider did not grant offline access")))
+        const result = NewSignInResult()
+        result.SetTokens(tokens)
+        result.SetIdentity(tokens.Identity())
+        result.SetDisplayName(tokens.DisplayName())
+        result.SetSecret(tokens.RefreshToken())
+        if provider == "sinty" && result.Identity() != "" && !strings.Contains(result.Identity(), "@") {
+            result.SetIdentity(result.Identity() + "@" + HostOf(cells.Or(client.Endpoints().Get("issuer"), client.AuthUri())))
+        }
+        if provider == "spotify" {
+            const known = SpotifyIdentity(client, tokens.AccessToken(), result) else fault { return .Err(fault) }
+            discard known
+        }
+        if result.Identity() == "" return .Err(kit.AccountsFault("PROTOCOL", kit.Tr("The provider did not say which account signed in")))
+        .Ok(result)
+    }
+}
+
+fn portOf(value u32) u16 {
+    const port = u16.From(value) else { return 0 }
+    port
+}
+
+fn NoOAuthFlow() OAuthFlow { OAuthFlow { base = NoSignInFlow() cell = cells.NullCell<oAuthFlowData>() } }
+
+fn oAuthFlowFields() oAuthFlowData {
+    oAuthFlowData {
+        server = appcore.NoHttpServer()
+        stateValue = ""
+        verifier = ""
+        redirectUri = ""
+        answered = false
+        client = NoOAuthClient()
+        capabilities = cells.NullList<String>()
+        acr = ""
+    }
+}
+
+fn freshOAuthFlow() OAuthFlow {
+    const cell0 = cells.NewCell(oAuthFlowFields())
+    OAuthFlow { base = SignInFlow { cell = cells.NewCell(signInFlowFields()) sort = .OAuthFlow(cell0.Clone()) } cell = cell0 }
+}
+
+fn NewOAuthFlow(provider String, client OAuthClient) OAuthFlow {
+    const made = freshOAuthFlow()
+    made.base.SetIdValue(kit.RandomToken(12))
+    made.base.SetProvider(strings.Copy(provider))
+    made.SetClient(client.Clone())
+    made
+}
+
+fn OAuthFlowPage(title String, text String) String {
+    return "<!doctype html><html><head><meta charset=\"utf-8\"><title>" + cells.EscapeMarkup(title) + "</title><style>body{font-family:Inter,system-ui,sans-serif;background:#242424;color:#fff;display:flex;align-items:center;justify-content:center;height:100vh;margin:0}main{text-align:center;max-width:32em}h1{font-size:22px}p{opacity:.75}</style></head><body><main><h1>" + cells.EscapeMarkup(title) + "</h1><p>" + cells.EscapeMarkup(text) + "</p></main></body></html>"
+}
+
+struct nextcloudFlowData {
+    pollUrl String
+    pollToken String
+    pollSource u32
+    polling bool
+    server String
+    acceptInvalid bool
+}
+
+struct NextcloudFlow implements cells.Handle<NextcloudFlow> {
+    base SignInFlow
+    cell cells.Cell<nextcloudFlowData>
+
+    fn Clone(self) NextcloudFlow { NextcloudFlow { base = self.base.Clone() cell = self.cell.Clone() } }
+
+    fn Same(self, other NextcloudFlow) bool { self.cell.Same(other.cell) }
+
+    fn IsNull(self) bool { self.cell.IsNull() }
+
+    fn PollUrl(self) String { cells.Read(self.cell, fn(data nextcloudFlowData) String { strings.Copy(data.pollUrl) }) }
+
+    fn SetPollUrl(self, value String) void { self.cell.Edit(fn(&data nextcloudFlowData) void capture(value) { data.pollUrl = strings.Copy(value) }) }
+
+    fn PollToken(self) String { cells.Read(self.cell, fn(data nextcloudFlowData) String { strings.Copy(data.pollToken) }) }
+
+    fn SetPollToken(self, value String) void { self.cell.Edit(fn(&data nextcloudFlowData) void capture(value) { data.pollToken = strings.Copy(value) }) }
+
+    fn PollSource(self) u32 { cells.Read(self.cell, fn(data nextcloudFlowData) u32 { data.pollSource }) }
+
+    fn SetPollSource(self, value u32) void { self.cell.Edit(fn(&data nextcloudFlowData) void capture(value) { data.pollSource = value }) }
+
+    fn Polling(self) bool { cells.Read(self.cell, fn(data nextcloudFlowData) bool { data.polling }) }
+
+    fn SetPolling(self, value bool) void { self.cell.Edit(fn(&data nextcloudFlowData) void capture(value) { data.polling = value }) }
+
+    fn Server(self) String { cells.Read(self.cell, fn(data nextcloudFlowData) String { strings.Copy(data.server) }) }
+
+    fn SetServer(self, value String) void { self.cell.Edit(fn(&data nextcloudFlowData) void capture(value) { data.server = strings.Copy(value) }) }
+
+    fn AcceptInvalid(self) bool { cells.Read(self.cell, fn(data nextcloudFlowData) bool { data.acceptInvalid }) }
+
+    fn SetAcceptInvalid(self, value bool) void { self.cell.Edit(fn(&data nextcloudFlowData) void capture(value) { data.acceptInvalid = value }) }
+
+    fn Stop(self) void {
+        if self.PollSource() != 0 {
+            discard sit.RemoveSource(self.PollSource())
+        }
+        self.SetPollSource(0)
+    }
+
+    fn Start(self) Result<String, values.Fault> {
+        const http = NewHttpProbe(self.AcceptInvalid())
+        const r = http.Request("POST", self.Server() + "/index.php/login/v2", .None, .Some("application/x-www-form-urlencoded"), .Some(""), cells.NullMap<String, String>()) else fault { return .Err(fault) }
+        if r.Status() == 404 {
+            return .Err(kit.AccountsFault("PROTOCOL", i18n.Fill1(kit.Tr("%s is not a Nextcloud server, or it is too old for browser sign-in. Use an app password instead."), HostOf(self.Server()))))
+        }
+        if r.Status() != 200 {
+            return .Err(kit.AccountsFault("PROTOCOL", i18n.Fill1(kit.Tr("The server refused to start the sign-in (HTTP %u)"), format.U32(r.Status()))))
+        }
+        const answer = parsedObject(r.Body())
+        if answer.IsNull() || !answer.HasMember("poll") || answer.GetMember("poll").GetNodeType() != jsondoc.NodeType.Object {
+            return .Err(kit.AccountsFault("PROTOCOL", i18n.Fill1(kit.Tr("%s did not answer like a Nextcloud server"), HostOf(self.Server()))))
+        }
+        const poll = answer.GetObjectMember("poll")
+        self.SetPollToken(textMember(poll, "token"))
+        self.SetPollUrl(textMember(poll, "endpoint"))
+        const login = textMember(answer, "login")
+        self.base.ArmTimeout(1200)
+        const owner2 = self.Clone()
+        self.SetPollSource(sit.AddTimeoutSeconds(0, 2, fn() bool capture($owner2) {
+            const owner = owner2.Clone()
+            fibers.Start(fn() void capture($owner) { owner.Poll() })
+            true
+        }))
+        .Ok(login)
+    }
+
+    fn Poll(self) void {
+        if self.Polling() || self.base.Finished() return
+        self.SetPolling(true)
+        match self.askOnce() {
+            Ok: {}
+            Err(problem): values.Debug("poll: " + problem.Message)
+        }
+        self.SetPolling(false)
+    }
+
+    fn askOnce(self) Result<void, values.Fault> {
+        const form = "token=" + kit.Escaped(self.PollToken())
+        const reply = NewHttpProbe(self.AcceptInvalid()).Request("POST", self.PollUrl(), .None, .Some("application/x-www-form-urlencoded"), .Some(form), cells.NullMap<String, String>()) else fault { return .Err(fault) }
+        if reply.Status() != 200 return .Ok
+        const answer = ParseObject(reply.Body(), HostOf(self.Server())) else fault { return .Err(fault) }
+        const result = NewSignInResult()
+        result.SetServer(NormalizeServer(textMember(answer, "server")))
+        result.SetLoginName(textMember(answer, "loginName"))
+        result.SetSecret(textMember(answer, "appPassword"))
+        result.SetIdentity(result.LoginName())
+        self.base.Finish(result, "")
+        .Ok
+    }
+}
+
+fn NoNextcloudFlow() NextcloudFlow { NextcloudFlow { base = NoSignInFlow() cell = cells.NullCell<nextcloudFlowData>() } }
+
+fn nextcloudFlowFields() nextcloudFlowData {
+    nextcloudFlowData {
+        pollUrl = ""
+        pollToken = ""
+        pollSource = 0
+        polling = false
+        server = ""
+        acceptInvalid = false
+    }
+}
+
+fn freshNextcloudFlow() NextcloudFlow {
+    const cell0 = cells.NewCell(nextcloudFlowFields())
+    NextcloudFlow { base = SignInFlow { cell = cells.NewCell(signInFlowFields()) sort = .NextcloudFlow(cell0.Clone()) } cell = cell0 }
+}
+
+fn NewNextcloudFlow(server String, acceptInvalid bool) NextcloudFlow {
+    const made = freshNextcloudFlow()
+    made.base.SetIdValue(kit.RandomToken(12))
+    made.base.SetProvider("nextcloud")
+    made.SetServer(strings.Copy(server))
+    made.SetAcceptInvalid(acceptInvalid)
+    made
+}

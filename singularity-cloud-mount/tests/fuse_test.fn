@@ -1,0 +1,63 @@
+package main
+
+import sinty
+import sinty.fibers
+import sinty.services
+import sinty.values
+import sit.gio as gio
+import std.text as strings
+
+fn localAccount(id String) sinty.Account {
+    var facts = sinty.NewVariantBuilder("a{sv}")
+    facts.AddEntry("id", sinty.VariantText(id))
+    facts.AddEntry("name", sinty.VariantText("Local Drive"))
+    facts.AddEntry("provider", sinty.VariantText("local"))
+    sinty.LocalAccount(id, facts.End())
+}
+
+fn inWorker($work transferable fn() bool, label String) void { check(fibers.InWorker<bool>($work), label) }
+
+fn waitFor(ready fn() bool, label String) void {
+    var turns = 0
+    while turns < 100 {
+        if ready() return
+        fibers.Sleep(50)
+        turns += 1
+    }
+    panic(label)
+}
+
+test "a mounted drive reads, writes, renames and removes" {
+    const wanted = values.EnvironmentText("CLOUD_MOUNT_TEST_FUSE") else { return }
+    if wanted != "1" return
+    const folder = freshFolder()
+    const remote = values.JoinPath([strings.Copy(folder), "remote"])
+    const point = values.JoinPath([strings.Copy(folder), "mount"])
+    for path in [strings.Copy(remote), strings.Copy(point), values.JoinPath([strings.Copy(remote), "Docs"])] { discard gio.MkdirWithParents(path, 448) }
+    writeText(values.JoinPath([strings.Copy(remote), "hello.txt"]), "hello")
+    const config = MountConfig { ListingTtl = 0 CacheLimit = 1048576 AttrValidity = 0.0 }
+    const fs = NewDriveFs(localAccount("local-test"), services.CloudDriveForMount("local-test", remote), point, values.JoinPath([strings.Copy(folder), "cache"]), config)
+    const started = fs.Start() else problem { panic(problem) }
+    discard started
+    const first = strings.Copy(point)
+    inWorker(fn() bool capture($first) { readText(first + "/hello.txt") == "hello" }, "a file is read through the mount")
+    const second = strings.Copy(point)
+    inWorker(fn() bool capture($second) {
+        writeText(second + "/Docs/new.txt", "fresh")
+        readText(second + "/Docs/new.txt") == "fresh"
+    }, "a new file is written through the mount")
+    const landed = remote + "/Docs/new.txt"
+    waitFor(fn() bool capture(landed) { readText(landed) == "fresh" }, "the new file reaches the drive")
+    waitFor(fn() bool capture(fs) { fs.PendingUploads() == 0 }, "nothing is left to upload")
+    const third = strings.Copy(point)
+    inWorker(fn() bool capture($third) { values.RenameFile(third + "/Docs/new.txt", third + "/moved.txt") == 0 }, "a file is renamed")
+    check(readText(remote + "/moved.txt") == "fresh" && !values.FileExists(landed), "the drive has the new name")
+    const fourth = strings.Copy(point)
+    inWorker(fn() bool capture($fourth) { gio.Rmdir(fourth + "/Docs") == 0 && values.RemoveFile(fourth + "/moved.txt") == 0 }, "files and folders are removed")
+    check(!values.FileExists(remote + "/moved.txt") && !values.FileExists(remote + "/Docs"), "the drive lost them too")
+    const fifth = strings.Copy(point)
+    inWorker(fn() bool capture($fifth) { gio.MkdirWithParents(fifth + "/.Trash-1000", 448) != 0 }, "trash folders are refused at the top")
+    fs.Stop()
+    check(!isMounted(point), "the mount is gone")
+    removeTree(folder)
+}

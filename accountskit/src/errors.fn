@@ -1,0 +1,56 @@
+package accountskit
+
+import sinty.cells
+import sinty.i18n
+import sinty.platform
+import sinty.streams
+import sinty.values
+
+/// Translates a string of the online accounts.
+fn Tr(message String) String { i18n.TrIn("singularity-accounts", message) }
+
+/// An error of the accounts service, named as the last part of its bus name in capitals.
+fn AccountsFault(kind String, message String) values.Fault { values.NewFault("Singularity.AccountsDaemon.AccountsError." + kind, message) }
+
+fn IsAccountsFault(fault values.Fault, kind String) bool { fault.Matches("Singularity.AccountsDaemon.AccountsError." + kind) }
+
+/// Returns the text held by some bytes, up to the first zero.
+fn BytesText(bytes values.Octets) String {
+    if bytes.IsNull() || bytes.Size() == 0 return ""
+    bytes.Text()
+}
+
+fn systemRandom(count i32) Option<values.Octets> {
+    const raw = values.NewOctets(count)
+    const source = streams.OpenFile("/dev/urandom") else { return .None }
+    var read i64 = 0
+    const filled = source.ReadAll(raw, &read, streams.NoCancellable()) else { return .None }
+    discard filled
+    discard source.Close(streams.NoCancellable())
+    if read != i64.From(count) return .None
+    .Some(raw)
+}
+
+/// Returns a random token of that many bytes, written for an address.
+fn RandomToken(count i32) String {
+    const raw = systemRandom(count) else {
+        const drawn = values.NewOctets(count)
+        for at in range(0, count, 1) { drawn.Set(at, values.ByteOfI32(values.RandomBetween(0, 256))) }
+        return Base64url(drawn)
+    }
+    Base64url(raw)
+}
+
+fn Base64url(data values.Octets) String {
+    values.Replaced(values.Replaced(values.Replaced(values.EncodeBase64(data), "+", "-"), "/", "_"), "=", "")
+}
+
+fn Base64urlDecode(source String) values.Octets {
+    var padded = values.Replaced(values.Replaced(source, "-", "+"), "_", "/")
+    while cells.Length(padded) % 4 != 0 { padded += "=" }
+    values.DecodeBase64(padded)
+}
+
+/// Escapes a text for the query of an address.
+fn Escaped(source String) String { platform.UriEscape(source, "", false) }
+

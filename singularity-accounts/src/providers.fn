@@ -1,0 +1,530 @@
+package main
+
+import accountskit as kit
+import sinty.appcore
+import sinty.cells
+import sinty.platform
+import sinty.values
+import std.text as strings
+
+struct providerInfoData {
+    id String
+    name String
+    description String
+    icon String
+    auth String
+    capabilities cells.List<String>
+}
+
+struct ProviderInfo implements cells.Handle<ProviderInfo> {
+    cell cells.Cell<providerInfoData>
+
+    fn Clone(self) ProviderInfo { ProviderInfo { cell = self.cell.Clone() } }
+
+    fn Same(self, other ProviderInfo) bool { self.cell.Same(other.cell) }
+
+    fn IsNull(self) bool { self.cell.IsNull() }
+
+    fn Id(self) u64 { self.cell.Id() }
+
+    fn IdValue(self) String { cells.Read(self.cell, fn(data providerInfoData) String { strings.Copy(data.id) }) }
+
+    fn SetIdValue(self, value String) void { self.cell.Edit(fn(&data providerInfoData) void capture(value) { data.id = strings.Copy(value) }) }
+
+    fn Name(self) String { cells.Read(self.cell, fn(data providerInfoData) String { strings.Copy(data.name) }) }
+
+    fn SetName(self, value String) void { self.cell.Edit(fn(&data providerInfoData) void capture(value) { data.name = strings.Copy(value) }) }
+
+    fn Description(self) String { cells.Read(self.cell, fn(data providerInfoData) String { strings.Copy(data.description) }) }
+
+    fn SetDescription(self, value String) void { self.cell.Edit(fn(&data providerInfoData) void capture(value) { data.description = strings.Copy(value) }) }
+
+    fn Icon(self) String { cells.Read(self.cell, fn(data providerInfoData) String { strings.Copy(data.icon) }) }
+
+    fn SetIcon(self, value String) void { self.cell.Edit(fn(&data providerInfoData) void capture(value) { data.icon = strings.Copy(value) }) }
+
+    fn Auth(self) String { cells.Read(self.cell, fn(data providerInfoData) String { strings.Copy(data.auth) }) }
+
+    fn SetAuth(self, value String) void { self.cell.Edit(fn(&data providerInfoData) void capture(value) { data.auth = strings.Copy(value) }) }
+
+    fn Capabilities(self) cells.List<String> { cells.Read(self.cell, fn(data providerInfoData) cells.List<String> { data.capabilities.Clone() }) }
+
+    fn SetCapabilities(self, value cells.List<String>) void { self.cell.Edit(fn(&data providerInfoData) void capture(value) { data.capabilities = value.Clone() }) }
+
+    fn ToVariant(self, configured bool, client OAuthClient) cells.Map<String, appcore.Variant> {
+        const t = cells.TextMap<appcore.Variant>(fn(value appcore.Variant) appcore.Variant { value.Clone() })
+        t.Set("id", appcore.VariantString(self.IdValue()))
+        t.Set("name", appcore.VariantString(self.Name()))
+        t.Set("description", appcore.VariantString(self.Description()))
+        t.Set("icon", appcore.VariantString(self.Icon()))
+        t.Set("auth", appcore.VariantString(self.Auth()))
+        t.Set("capabilities", appcore.VariantStrv(self.Capabilities()))
+        t.Set("configured", appcore.VariantBoolean(configured))
+        if !client.IsNull() {
+            t.Set("client-source", appcore.VariantString(if client.Configured() { client.SourceKind() } else { "" }))
+            t.Set("client-path", appcore.VariantString(if client.Configured() { client.Source() } else { "" }))
+            t.Set("client-id", appcore.VariantString(client.ClientId()))
+            t.Set("client-has-secret", appcore.VariantBoolean(client.ClientSecret() != ""))
+        }
+        return t
+    }
+}
+
+fn NoProviderInfo() ProviderInfo { ProviderInfo { cell = cells.NullCell<providerInfoData>() } }
+
+fn providerInfoFields() providerInfoData {
+    providerInfoData {
+        id = ""
+        name = ""
+        description = ""
+        icon = ""
+        auth = ""
+        capabilities = cells.NullList<String>()
+    }
+}
+
+fn freshProviderInfo() ProviderInfo {
+    ProviderInfo { cell = cells.NewCell(providerInfoFields()) }
+}
+
+fn NewProviderInfo(id String, name String, description String, icon String, auth String, capabilities cells.List<String>) ProviderInfo {
+    const made = freshProviderInfo()
+    made.SetIdValue(strings.Copy(id))
+    made.SetName(strings.Copy(name))
+    made.SetDescription(strings.Copy(description))
+    made.SetIcon(strings.Copy(icon))
+    made.SetAuth(strings.Copy(auth))
+    made.SetCapabilities(capabilities.Clone())
+    made
+}
+
+fn GoogleScopes() String { "openid email profile https://mail.google.com/ https://www.googleapis.com/auth/calendar https://www.googleapis.com/auth/carddav https://www.googleapis.com/auth/tasks https://www.googleapis.com/auth/drive https://www.googleapis.com/auth/drive.appdata https://www.googleapis.com/auth/photospicker.mediaitems.readonly https://www.googleapis.com/auth/photoslibrary.appendonly https://www.googleapis.com/auth/photoslibrary.readonly.appcreateddata" }
+
+fn GoogleBaseScopes() String { "openid email profile" }
+
+fn SpotifyScopes() String { "user-read-private user-library-read playlist-read-private playlist-read-collaborative user-read-playback-state user-modify-playback-state user-read-currently-playing" }
+
+fn GoogleVideosScope() String { "https://www.googleapis.com/auth/youtube.readonly" }
+
+fn GoogleChatScopes() String { "https://www.googleapis.com/auth/chat.spaces.readonly https://www.googleapis.com/auth/chat.messages https://www.googleapis.com/auth/chat.memberships.readonly https://www.googleapis.com/auth/chat.users.readstate" }
+
+fn MicrosoftChatScopes() String { "https://graph.microsoft.com/Chat.ReadWrite https://graph.microsoft.com/ChatMessage.Send https://graph.microsoft.com/People.Read https://graph.microsoft.com/User.ReadBasic.All" }
+
+fn MicrosoftMailScopes() String { "offline_access https://outlook.office.com/IMAP.AccessAsUser.All https://outlook.office.com/SMTP.Send" }
+
+fn MicrosoftGraphScopes() String { "offline_access openid email profile https://graph.microsoft.com/User.Read https://graph.microsoft.com/Calendars.ReadWrite https://graph.microsoft.com/Contacts.ReadWrite https://graph.microsoft.com/Tasks.ReadWrite https://graph.microsoft.com/Files.ReadWrite" }
+
+fn MicrosoftGraphFilesSharedScopes() String { "https://graph.microsoft.com/Files.ReadWrite.All https://graph.microsoft.com/Sites.Read.All" }
+
+fn MicrosoftGraphMailScopes() String { "https://graph.microsoft.com/Mail.ReadWrite https://graph.microsoft.com/Mail.Send https://graph.microsoft.com/MailboxSettings.ReadWrite" }
+
+fn MicrosoftGraphMailSharedScopes() String { "https://graph.microsoft.com/Mail.ReadWrite.Shared https://graph.microsoft.com/Mail.Send.Shared" }
+
+fn MicrosoftGraphSharedScopes() String { "https://graph.microsoft.com/Calendars.ReadWrite.Shared https://graph.microsoft.com/Contacts.ReadWrite.Shared" }
+
+fn MicrosoftImapFallback() String { "mail-imap" }
+
+/// Returns every provider the service knows.
+fn AllProviders() cells.List<ProviderInfo> {
+    const items = cells.Handles<ProviderInfo>()
+    items.Add(NewProviderInfo("nextcloud", "Nextcloud", kit.Tr("Calendars, contacts, tasks and files on a Nextcloud server"), "singularity-account-nextcloud", "login-flow", cells.TextsOf(["calendar", "contacts", "tasks", "files", "photos", "notes", "music", "videos", "chat"])))
+    items.Add(NewProviderInfo("google", "Google", kit.Tr("Mail, calendar, contacts, tasks, Drive and Google Photos"), "singularity-account-google", "oauth2", cells.TextsOf(["mail", "calendar", "contacts", "tasks", "files", "photos", "videos", "chat"])))
+    items.Add(NewProviderInfo("microsoft", "Microsoft", kit.Tr("Outlook.com and Microsoft 365 mail, calendar, contacts, To Do and OneDrive"), "singularity-account-microsoft", "oauth2", cells.TextsOf(["mail", "calendar", "contacts", "tasks", "files", "photos", "chat"])))
+    items.Add(NewProviderInfo("sinty", kit.Tr("Organization"), kit.Tr("Your organization's Sinty account: files on Sinty Cloud and device administration"), "singularity-account-generic", "oauth2", cells.TextsOf(["files", "devices"])))
+    items.Add(NewProviderInfo("owncloud", "ownCloud", kit.Tr("Calendars, contacts, tasks and files on an ownCloud server"), "singularity-account-owncloud", "password", cells.TextsOf(["calendar", "contacts", "tasks", "files"])))
+    items.Add(NewProviderInfo("exchange", "Exchange", kit.Tr("Mail and calendar on an Exchange server in your organization"), "singularity-account-exchange", "password", cells.TextsOf(["mail", "calendar"])))
+    items.Add(NewProviderInfo("imap", kit.Tr("Mail (IMAP and SMTP)"), kit.Tr("Any mail account with its server details"), "singularity-account-mail", "password", cells.TextsOf(["mail"])))
+    items.Add(NewProviderInfo("proton", "Proton", kit.Tr("Proton Mail through Proton Mail Bridge"), "singularity-account-secure-mail", "password", cells.TextsOf(["mail"])))
+    items.Add(NewProviderInfo("caldav", kit.Tr("Calendar and Contacts (CalDAV, CardDAV)"), kit.Tr("Any CalDAV or CardDAV server"), "singularity-account-caldav", "password", cells.TextsOf(["calendar", "contacts", "tasks"])))
+    items.Add(NewProviderInfo("webdav", kit.Tr("Files (WebDAV)"), kit.Tr("Any WebDAV file server"), "singularity-account-webdav", "password", cells.TextsOf(["files"])))
+    items.Add(NewProviderInfo("jellyfin", "Jellyfin", kit.Tr("Music and videos on your Jellyfin server"), "singularity-account-media-server", "password", cells.TextsOf(["music", "videos"])))
+    items.Add(NewProviderInfo("subsonic", kit.Tr("Navidrome and Subsonic"), kit.Tr("Music on a Navidrome, Subsonic, Airsonic or gonic server"), "singularity-account-media-server", "password", cells.TextsOf(["music"])))
+    items.Add(NewProviderInfo("listenbrainz", "ListenBrainz", kit.Tr("Keep a public history of the music you listen to"), "singularity-account-listening", "password", cells.TextsOf(["music"])))
+    items.Add(NewProviderInfo("spotify", "Spotify", kit.Tr("Browse your Spotify library and control playback on your devices. Needs your own developer client ID."), "singularity-account-music-service", "oauth2", cells.TextsOf(["music"])))
+    items
+}
+
+fn FindProvider(id String) ProviderInfo {
+    for p in AllProviders().Items() {
+        if p.IdValue() == id return p.Clone()
+    }
+    return NoProviderInfo()
+}
+
+fn NormalizeServer(input String) String {
+    var s = cells.Strip(input)
+    if s == "" return s
+    if !strings.StartsWith(s, "http://") && !strings.StartsWith(s, "https://") {
+        s = "https://" + s
+    }
+    while strings.EndsWith(s, "/") {
+        s = cells.Substring(s, 0, cells.Length(s) - 1)
+    }
+    if strings.EndsWith(s, "/index.php") {
+        s = cells.Substring(s, 0, cells.Length(s) - 10)
+    }
+    return s
+}
+
+fn HostOf(url String) String {
+    const address = appcore.ParseUri(url) else { return strings.Copy(url) }
+    cells.Or(address.GetHost(), url)
+}
+
+fn ResourceFor(provider String, capability String) String {
+    if provider == "microsoft" {
+        if capability == "mail" return "mail"
+        if capability == "mail-graph" return "graph-mail"
+        if capability == "chat" return "graph-chat"
+        return "graph"
+    }
+    return "default"
+}
+
+fn ScopeForCapability(provider String, capability String) String {
+    if provider == "spotify" return SpotifyScopes()
+    if provider == "microsoft" {
+        return MicrosoftChatScopes() if capability == "chat" else ""
+    }
+    if provider != "google" return ""
+    if capability == "mail" return "https://mail.google.com/"
+    if capability == "calendar" return "https://www.googleapis.com/auth/calendar"
+    if capability == "contacts" return "https://www.googleapis.com/auth/carddav"
+    if capability == "tasks" return "https://www.googleapis.com/auth/tasks"
+    if capability == "files" {
+        return "https://www.googleapis.com/auth/drive https://www.googleapis.com/auth/drive.appdata"
+    }
+    if capability == "photos" {
+        return "https://www.googleapis.com/auth/photospicker.mediaitems.readonly https://www.googleapis.com/auth/photoslibrary.appendonly https://www.googleapis.com/auth/photoslibrary.readonly.appcreateddata"
+    }
+    if capability == "videos" return GoogleVideosScope()
+    if capability == "chat" return GoogleChatScopes()
+    return ""
+}
+
+fn DefaultEnabled(provider String, capabilities cells.List<String>) cells.List<String> {
+    var on = cells.Texts()
+    for c in capabilities.Items() {
+        if NeedsConsent(provider, c) continue
+        if provider == "nextcloud" && c == "videos" continue
+        on.Add(strings.Copy(c))
+    }
+    return on.Copy()
+}
+
+fn NeedsConsent(provider String, capability String) bool {
+    if capability == "chat" return provider == "google" || provider == "microsoft"
+    return provider == "google" && capability == "videos"
+}
+
+fn DefaultCapabilities(provider String) cells.List<String> {
+    var caps = cells.Texts()
+    const info = FindProvider(provider)
+    if info.IsNull() return caps.Copy()
+    for c in info.Capabilities().Items() {
+        if !NeedsConsent(provider, c) {
+            caps.Add(strings.Copy(c))
+        }
+    }
+    return caps.Copy()
+}
+
+fn HasScope(granted String, scope String) bool {
+    for s in cells.Split(granted, " ", 0).Items() {
+        if s == scope return true
+    }
+    return false
+}
+
+fn Granted(r AccountRecord, capability String) bool {
+    if !NeedsConsent(r.Provider(), capability) return true
+    const scope = ScopeForCapability(r.Provider(), capability)
+    for s in cells.Split(scope, " ", 0).Items() {
+        const ok = MicrosoftGranted(r.Endpoint("granted-scopes", ""), s) if r.Provider() == "microsoft" else HasScope(r.Endpoint("granted-scopes", ""), s)
+        if !ok return false
+    }
+    return true
+}
+
+fn ScopesFor(provider String, resource String, granted String) String {
+    if provider == "google" return GoogleScopes()
+    if resource == "mail" return MicrosoftMailScopes()
+    if resource == "graph-chat" return "offline_access https://graph.microsoft.com/User.Read " + MicrosoftChatScopes()
+    const mail = resource == "graph-mail"
+    const sb = cells.NewWriterWith(if mail { "offline_access " + MicrosoftGraphMailScopes() } else { MicrosoftGraphScopes() })
+    for s in cells.Split(MicrosoftGraphMailSharedScopes() if mail else MicrosoftGraphSharedScopes(), " ", 0).Items() {
+        if MicrosoftGranted(granted, s) {
+            sb.Append(" ")
+            sb.Append(s)
+        }
+    }
+    if !mail {
+        for s2 in cells.Split(MicrosoftGraphFilesSharedScopes(), " ", 0).Items() {
+            if MicrosoftGranted(granted, s2) {
+                sb.Append(" ")
+                sb.Append(s2)
+            }
+        }
+    }
+    return sb.Text()
+}
+
+fn ShortScope(scope String) String {
+    const s = values.Down(scope)
+    return cells.Substring(s, 28, -1) if strings.StartsWith(s, "https://graph.microsoft.com/") else strings.Copy(s)
+}
+
+fn MicrosoftGranted(granted String, scope String) bool {
+    const want = ShortScope(scope)
+    for s in cells.Split(granted, " ", 0).Items() {
+        if s != "" && ShortScope(s) == want return true
+    }
+    return false
+}
+
+fn MergeGranted(r AccountRecord, scope String) void {
+    var granted = r.Endpoint("granted-scopes", "")
+    for sc in cells.Split(scope, " ", 0).Items() {
+        if sc != "" && !HasScope(granted, sc) {
+            granted = strings.Copy(sc) if granted == "" else granted + " " + sc
+        }
+    }
+    if granted != "" {
+        r.Endpoints().Set("granted-scopes", strings.Copy(granted))
+    }
+}
+
+fn GraphMailGranted(r AccountRecord) bool {
+    const granted = r.Endpoint("granted-scopes", "")
+    for s in cells.Split(MicrosoftGraphMailScopes(), " ", 0).Items() {
+        if !strings.EndsWith(s, "MailboxSettings.ReadWrite") && !MicrosoftGranted(granted, s) return false
+    }
+    return true
+}
+
+fn ImapGranted(r AccountRecord) bool {
+    return HasScope(r.Endpoint("granted-scopes", ""), "https://outlook.office.com/IMAP.AccessAsUser.All")
+}
+
+fn LegacyImapMail(r AccountRecord) bool {
+    return r.Provider() == "microsoft" && r.Auth() == "oauth2" && r.HasCapability("mail") && r.Endpoint("mail-api", "") != "graph" && r.Endpoint("mail-fallback", "") != "imap"
+}
+
+fn UseGraphMail(r AccountRecord) void {
+    r.Endpoints().Set("mail-api", "graph")
+    discard r.Endpoints().Unset("mail-fallback")
+}
+
+fn UseImapMail(r AccountRecord) void {
+    r.Endpoints().Set("mail-api", "imap")
+    r.Endpoints().Set("mail-fallback", "imap")
+}
+
+fn Upgrade(r AccountRecord) bool {
+    var changed = UpgradePhotos(r)
+    const info = FindProvider(r.Provider())
+    if info.IsNull() return changed
+    if r.Provider() == "google" && r.Auth() == "oauth2" && !r.HasCapability("videos") {
+        var caps = r.Capabilities().Copy()
+        caps.Add("videos")
+        r.SetCapabilities(caps.Clone())
+        r.Endpoints().Set("youtube", "https://www.googleapis.com/youtube/v3/")
+        r.Endpoints().Set("videos-api", "youtube")
+        changed = true
+    }
+    if r.Provider() == "nextcloud" && !r.HasCapability("videos") {
+        var caps = r.Capabilities().Copy()
+        caps.Add("videos")
+        r.SetCapabilities(caps.Clone())
+        r.Endpoints().Set("videos-api", "webdav")
+        changed = true
+    }
+    if (r.Provider() == "google" || r.Provider() == "microsoft") && r.Auth() == "oauth2" && !r.HasCapability("chat") {
+        var caps = r.Capabilities().Copy()
+        caps.Add("chat")
+        r.SetCapabilities(caps.Clone())
+        r.Endpoints().Set("chat-api", "google-chat" if r.Provider() == "google" else "teams")
+        changed = true
+    }
+    if r.Provider() == "nextcloud" && !r.HasCapability("chat") {
+        var caps = r.Capabilities().Copy()
+        caps.Add("chat")
+        r.SetCapabilities(caps.Clone())
+        var on = r.Enabled().Copy()
+        on.Add("chat")
+        r.SetEnabled(on.Clone())
+        r.Endpoints().Set("chat-api", "talk")
+        changed = true
+    }
+    if r.Provider() == "nextcloud" && !r.HasCapability("music") {
+        var caps = r.Capabilities().Copy()
+        caps.Add("music")
+        r.SetCapabilities(caps.Clone())
+        var on = r.Enabled().Copy()
+        on.Add("music")
+        r.SetEnabled(on.Clone())
+        r.Endpoints().Set("music-api", "webdav")
+        changed = true
+    }
+    return changed
+}
+
+fn UpgradePhotos(r AccountRecord) bool {
+    const info = FindProvider(r.Provider())
+    if info.IsNull() || !info.Capabilities().Contains("photos") || r.HasCapability("photos") return false
+    if r.Provider() == "google" && r.Auth() != "oauth2" return false
+    var caps = r.Capabilities().Copy()
+    caps.Add("photos")
+    r.SetCapabilities(caps.Clone())
+    var on = r.Enabled().Copy()
+    on.Add("photos")
+    r.SetEnabled(on.Clone())
+    const d = cells.TextTable()
+    if r.Provider() == "nextcloud" {
+        d.Set("photos", r.Server() + "/remote.php/dav/photos/" + platform.UriEscape(r.Endpoint("dav-user", r.Identity()), "@", false) + "/")
+        d.Set("photos-api", "nextcloud")
+    }
+    if r.Provider() == "google" {
+        d.Set("google-photos", "https://photoslibrary.googleapis.com/v1/")
+        d.Set("google-photos-picker", "https://photospicker.googleapis.com/v1/")
+        d.Set("photos-api", "google")
+    }
+    if r.Provider() == "microsoft" {
+        d.Set("photos-api", "onedrive")
+    }
+    for key in d.Keys().Items() {
+        const entry = d.At(key)
+        if !r.Endpoints().Has(key) {
+            r.Endpoints().Set(strings.Copy(key), strings.Copy(entry))
+        }
+    }
+    if r.Auth() == "oauth2" {
+        const client = OAuthConfigLoad(r.Provider())
+        const table = client.Endpoints()
+        for key2 in table.Keys().Items() {
+            const entry2 = table.At(key2)
+            if strings.StartsWith(key2, "google-photos") {
+                r.Endpoints().Set(strings.Copy(key2), values.Replaced(entry2, "{email}", r.Identity()))
+            }
+        }
+    }
+    return true
+}
+
+fn ConsentScopes(provider String, capabilities cells.List<String>) String {
+    if provider == "sinty" return "openid profile"
+    if provider == "spotify" return SpotifyScopes()
+    if provider == "google" {
+        if capabilities.IsNull() return GoogleScopes()
+        const sb = cells.NewWriterWith(GoogleBaseScopes())
+        for c in capabilities.Items() {
+            const scope = ScopeForCapability(provider, c)
+            if scope != "" {
+                sb.Append(" ")
+                sb.Append(scope)
+            }
+        }
+        return sb.Text()
+    }
+    var scopes = MicrosoftGraphScopes() + " " + MicrosoftGraphMailScopes() + " " + MicrosoftGraphMailSharedScopes() + " " + MicrosoftGraphSharedScopes() + " " + MicrosoftGraphFilesSharedScopes() + " https://graph.microsoft.com/Files.ReadWrite.AppFolder"
+    if !capabilities.IsNull() && capabilities.Contains("chat") {
+        scopes += " " + MicrosoftChatScopes()
+    }
+    if !capabilities.IsNull() && capabilities.Contains(MicrosoftImapFallback()) {
+        scopes += " https://outlook.office.com/IMAP.AccessAsUser.All https://outlook.office.com/SMTP.Send"
+    }
+    return scopes
+}
+
+fn PutAll(r AccountRecord, valuesValue cells.Map<String, String>) void {
+    for key in valuesValue.Keys().Items() {
+        const entry = valuesValue.At(key)
+        r.Endpoints().Set(strings.Copy(key), values.Replaced(entry, "{email}", r.Identity()))
+    }
+}
+
+fn ApplyDefaults(r AccountRecord, client OAuthClient) void {
+    const d = cells.TextTable()
+    const subject = r.Provider()
+    if subject == "nextcloud" || subject == "owncloud" {
+        const user = r.Endpoint("dav-user", r.Identity())
+        d.Set("caldav", r.Server() + "/remote.php/dav/")
+        d.Set("carddav", r.Server() + "/remote.php/dav/")
+        d.Set("webdav", r.Server() + "/remote.php/dav/files/" + platform.UriEscape(user, "@", false) + "/")
+        d.Set("calendar-api", "caldav")
+        d.Set("contacts-api", "carddav")
+        d.Set("tasks-api", "caldav")
+        d.Set("files-api", "webdav")
+        if r.Provider() == "nextcloud" {
+            d.Set("photos", r.Server() + "/remote.php/dav/photos/" + platform.UriEscape(user, "@", false) + "/")
+            d.Set("photos-api", "nextcloud")
+            d.Set("music-api", "webdav")
+            d.Set("chat-api", "talk")
+        }
+    }
+    if subject == "google" {
+        d.Set("mail-address", "{email}")
+        d.Set("imap-host", "imap.gmail.com")
+        d.Set("imap-port", "993")
+        d.Set("imap-security", "tls")
+        d.Set("imap-user", "{email}")
+        d.Set("smtp-host", "smtp.gmail.com")
+        d.Set("smtp-port", "465")
+        d.Set("smtp-security", "tls")
+        d.Set("smtp-user", "{email}")
+        if r.Auth() == "oauth2" {
+            d.Set("mail-auth", "xoauth2")
+            d.Set("caldav", "https://apidata.googleusercontent.com/caldav/v2/{email}/user")
+            d.Set("carddav", "https://www.googleapis.com/carddav/v1/principals/{email}/lists/default/")
+            d.Set("google-tasks", "https://tasks.googleapis.com/tasks/v1/")
+            d.Set("google-drive", "https://www.googleapis.com/drive/v3/")
+            d.Set("google-drive-upload", "https://www.googleapis.com/upload/drive/v3/")
+            d.Set("calendar-api", "caldav")
+            d.Set("contacts-api", "carddav")
+            d.Set("tasks-api", "google")
+            d.Set("files-api", "google-drive")
+            d.Set("google-photos", "https://photoslibrary.googleapis.com/v1/")
+            d.Set("google-photos-picker", "https://photospicker.googleapis.com/v1/")
+            d.Set("photos-api", "google")
+            d.Set("youtube", "https://www.googleapis.com/youtube/v3/")
+            d.Set("videos-api", "youtube")
+            d.Set("google-chat", "https://chat.googleapis.com/v1/")
+            d.Set("chat-api", "google-chat")
+        } else {
+            d.Set("mail-auth", "password")
+        }
+    }
+    if subject == "microsoft" {
+        d.Set("mail-address", "{email}")
+        d.Set("mail-api", "graph")
+        d.Set("imap-host", "outlook.office365.com")
+        d.Set("imap-port", "993")
+        d.Set("imap-security", "tls")
+        d.Set("imap-user", "{email}")
+        d.Set("smtp-host", "smtp.office365.com")
+        d.Set("smtp-port", "587")
+        d.Set("smtp-security", "starttls")
+        d.Set("smtp-user", "{email}")
+        d.Set("mail-auth", "xoauth2")
+        d.Set("graph", "https://graph.microsoft.com/v1.0/")
+        d.Set("calendar-api", "graph")
+        d.Set("contacts-api", "graph")
+        d.Set("tasks-api", "graph")
+        d.Set("files-api", "onedrive")
+        d.Set("photos-api", "onedrive")
+        d.Set("chat-api", "teams")
+    }
+    if subject == "spotify" {
+        d.Set("spotify-api", "https://api.spotify.com/v1/")
+        d.Set("music-api", "spotify")
+    }
+    for key in d.Keys().Items() {
+        const entry = d.At(key)
+        if !r.Endpoints().Has(key) {
+            r.Endpoints().Set(strings.Copy(key), values.Replaced(entry, "{email}", r.Identity()))
+        }
+    }
+    if !client.IsNull() {
+        PutAll(r, client.Endpoints())
+    }
+}

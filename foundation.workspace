@@ -1,0 +1,4 @@
+format foundation.workspace/v1
+member accountskit accountskit
+member singularity-accounts singularity-accounts
+member singularity-accounts-signin singularity-accounts-signin

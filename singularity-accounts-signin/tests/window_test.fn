@@ -1,0 +1,41 @@
+package main
+
+fn isStep(found PageStep, wanted i32) bool {
+    const code = match found {
+        Show: 0
+        Answer: 1
+        HandOver: 2
+        Blocked: 3
+        SameWindow: 4
+    }
+    code == wanted
+}
+
+fn back() String { "http://127.0.0.1:44957/" }
+
+test "the answer of a sign-in never opens as a page" {
+    const answer = "http://127.0.0.1:44957/?state=a&code=b"
+    expect(isStep(PageStepOf(answer, back(), false, false), 2))
+    expect(isStep(PageStepOf(answer, back(), false, true), 2))
+    expect(isStep(PageStepOf(answer, back(), true, false), 1))
+    expect(isStep(PageStepOf(answer, "", false, false), 0))
+}
+
+test "other pages stay in the window" {
+    expect(isStep(PageStepOf("https://accounts.google.com/v3/signin/rejected?continue=x", back(), false, false), 3))
+    expect(isStep(PageStepOf("https://help.example/", back(), false, true), 4))
+    expect(isStep(PageStepOf("https://help.example/", back(), false, false), 0))
+}
+
+test "errors of the service lose their bus name" {
+    expect(StripError("GDBus.Error:dev.sinty.Accounts.Error.AuthFailed: Wrong code: again") == "Wrong code: again")
+    expect(StripError("Timeout was reached") == "Timeout was reached")
+}
+
+test "the command line names the sign-in" {
+    const request = RequestOf(["--flow", "f1", "--url=https://sign-in.example/", "--provider-name", "Example"]) else { panic("refused") }
+    expect(request.FlowId == "f1" && !request.IsLocal())
+    expect(request.Url == "https://sign-in.example/" && request.ProviderName == "Example")
+    expect(request.ProviderIcon == "singularity-account-generic")
+    expect(RequestOf(["--flow", "f1"]).IsNone())
+}

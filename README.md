@@ -9,8 +9,8 @@ Online accounts for the [Singularity Desktop Environment](https://github.com/sin
 ## Requirements
 
 - [Meson](https://mesonbuild.com/) ≥ 1.0
-- [Vala](https://vala.dev/) compiler
-- json-glib-1.0, libsoup-3.0, libsecret-1, libgee-0.8
+- [Foundation](https://github.com/foundation-lang) SDK
+- fuse3 ≥ 3.10
 - [libsingularity](https://github.com/singularityos-lab/libsingularity)
 
 ## Build & Install

@@ -1,0 +1,147 @@
+package main
+
+import sinty.cells
+import sinty.services
+import sinty.values
+import std.format
+import std.text as strings
+
+/// An entry of a listing with the name it gets on disk.
+struct NamedEntry {
+    Name String
+    Entry services.CloudEntry
+
+    fn Clone(self) NamedEntry { NamedEntry { Name = strings.Copy(self.Name) Entry = self.Entry.Clone() } }
+}
+
+fn entryList() cells.List<services.CloudEntry> {
+    cells.NewList<services.CloudEntry>(
+        fn(value services.CloudEntry) services.CloudEntry { value.Clone() },
+        fn(left services.CloudEntry, right services.CloudEntry) bool { left.Id == right.Id }
+    )
+}
+
+fn NamesDocx() String { "application/vnd.openxmlformats-officedocument.wordprocessingml.document" }
+
+fn NamesXlsx() String { "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" }
+
+fn NamesPptx() String { "application/vnd.openxmlformats-officedocument.presentationml.presentation" }
+
+fn NamesSanitize(name String) String {
+    const sb = cells.NewWriter()
+    var c u32 = 0
+    var i = 0
+    const valid = strings.Copy(name) if values.IsUtf8(name) else values.ValidText(name)
+    while cells.NextChar(valid, &i, &c) {
+        if c == 47 || c < 0x20 {
+            sb.AppendChar(95)
+        } else {
+            sb.AppendChar(c)
+        }
+    }
+    var result = sb.Text()
+    if result == "" || result == "." || result == ".." {
+        result = "_" + result
+    }
+    while cells.Length(result) > 255 {
+        result = cells.Substring(result, 0, cells.CharOffset(result, cells.CharCount(result) - 1))
+    }
+    return result
+}
+
+fn NamesExtensionOf(name String) String {
+    const dot = values.LastIndexOf(name, ".", 0)
+    if dot <= 0 || dot == cells.Length(name) - 1 return ""
+    return cells.Substring(name, dot, -1)
+}
+
+fn NamesNumbered(name String, n i32, isFolder bool) String {
+    const ext = "" if isFolder else NamesExtensionOf(name)
+    const stem = cells.Substring(name, 0, cells.Length(name) - cells.Length(ext))
+    return stem + " (" + format.I32(n) + ")" + ext
+}
+
+fn NamesExportExtension(exportType String) String {
+    if exportType == NamesDocx() return ".docx"
+    if exportType == NamesXlsx() return ".xlsx"
+    if exportType == NamesPptx() return ".pptx"
+    if exportType == "application/vnd.oasis.opendocument.text" return ".odt"
+    if exportType == "application/vnd.oasis.opendocument.spreadsheet" return ".ods"
+    if exportType == "application/vnd.oasis.opendocument.presentation" return ".odp"
+    if exportType == "image/svg+xml" return ".svg"
+    return ""
+}
+
+fn NamesOfficeTypeFor(exportType String) String {
+    if exportType == "application/vnd.oasis.opendocument.text" return NamesDocx()
+    if exportType == "application/vnd.oasis.opendocument.spreadsheet" return NamesXlsx()
+    if exportType == "application/vnd.oasis.opendocument.presentation" return NamesPptx()
+    return strings.Copy(exportType)
+}
+
+/// Gives a document of the provider's own format the Office type and name it is exported as.
+fn NamesApplyExport(given services.CloudEntry) services.CloudEntry {
+    var entry = given.Clone()
+    if given.ExportType == "" return entry
+    const oldExt = NamesExportExtension(given.ExportType)
+    const kind = NamesOfficeTypeFor(given.ExportType)
+    const ext = NamesExportExtension(kind)
+    var name = strings.Copy(given.Name)
+    if oldExt != "" && oldExt != ext && strings.EndsWith(name, oldExt) {
+        name = cells.Substring(name, 0, cells.Length(name) - cells.Length(oldExt))
+    }
+    if ext != "" && !strings.EndsWith(name, ext) { name = name + ext }
+    entry.ExportType = strings.Copy(kind)
+    entry.ContentType = strings.Copy(kind)
+    entry.Name = name
+    entry
+}
+
+/// Returns the name the server knows for a local name.
+fn NamesRemoteName(localName String, entry Option<services.CloudEntry>) String {
+    const known = match entry {
+        Some(held): strings.Copy(held.ExportType)
+        None: ""
+    }
+    if known == "" return strings.Copy(localName)
+    const ext = NamesExportExtension(known)
+    if ext != "" && strings.EndsWith(localName, ext) && cells.Length(localName) > cells.Length(ext) {
+        return cells.Substring(localName, 0, cells.Length(localName) - cells.Length(ext))
+    }
+    strings.Copy(localName)
+}
+
+fn compareEntries(a services.CloudEntry, b services.CloudEntry) i32 {
+    const names = strings.Compare(NamesSanitize(a.Name), NamesSanitize(b.Name))
+    if names != 0 return names
+    if a.IsFolder != b.IsFolder return -1 if a.IsFolder else 1
+    strings.Compare(a.Id, b.Id)
+}
+
+/// Gives every entry of a folder a name of its own, the same whatever the order of the listing.
+fn NamesAssign(entries cells.List<services.CloudEntry>) cells.List<NamedEntry> {
+    const sorted = entries.Copy()
+    sorted.Sort(compareEntries)
+    const taken = cells.TextSet()
+    const wanted = cells.TextSet()
+    for entry in sorted.Items() { discard wanted.Add(NamesSanitize(entry.Name)) }
+    const result = cells.NewList<NamedEntry>(
+        fn(value NamedEntry) NamedEntry { value.Clone() },
+        fn(left NamedEntry, right NamedEntry) bool { left.Name == right.Name }
+    )
+    for entry in sorted.Items() {
+        const plain = NamesSanitize(entry.Name)
+        var name = strings.Copy(plain)
+        var n i32 = 2
+        while taken.Has(name) || (n > 2 && wanted.Has(name)) {
+            name = NamesNumbered(plain, n, entry.IsFolder)
+            n += 1
+        }
+        discard taken.Add(strings.Copy(name))
+        result.Add(NamedEntry { Name = name Entry = entry.Clone() })
+    }
+    result
+}
+
+/// Tells whether a name is one of the trash folders that must not appear at the top of a drive.
+fn NamesIsReserved(name String, atRoot bool) bool { atRoot && (name == ".Trash" || strings.StartsWith(name, ".Trash-")) }

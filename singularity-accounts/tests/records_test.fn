@@ -1,0 +1,136 @@
+package main
+
+import accountskit as kit
+import sinty.cells
+import sinty.platform
+import sinty.values
+import sit.gio as gio
+import std.text as strings
+
+test "the challenge of RFC 7636" {
+    check(ChallengeOf("dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk") == "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM", "S256 challenge")
+    const verifier = NewVerifier()
+    check(cells.Length(verifier) >= 43 && cells.Length(verifier) <= 128, "verifier length")
+}
+
+test "who a signed identity names" {
+    const tokens = NewTokenSet()
+    tokens.SetIdToken(jwt("{\"sub\":\"1\",\"email\":\"tester@gmail.test\",\"name\":\"Test Google\"}"))
+    check(tokens.Identity() == "tester@gmail.test", "google email")
+    check(tokens.DisplayName() == "Test Google", "name")
+    tokens.SetIdToken(jwt("{\"sub\":\"2\",\"preferred_username\":\"tester@outlook.test\"}"))
+    check(tokens.Identity() == "tester@outlook.test", "microsoft preferred_username")
+    tokens.SetIdToken("garbage")
+    check(tokens.Identity() == "", "invalid jwt")
+}
+
+test "answers of a token server" {
+    const first = accepted<TokenSet>(TokenSetParse("{\"access_token\":\"abc\",\"expires_in\":\"120\",\"refresh_token\":\"r1\",\"token_type\":\"Bearer\"}"))
+    check(first.AccessToken() == "abc" && first.ExpiresIn() == 120 && first.RefreshToken() == "r1", "string expires_in")
+    const second = accepted<TokenSet>(TokenSetParse("{\"access_token\":\"x\",\"expires_in\":3599}"))
+    check(second.ExpiresIn() == 3599 && second.RefreshToken() == "", "numeric expires_in")
+    check(refusedAs<TokenSet>(TokenSetParse("{\"token_type\":\"Bearer\"}"), "PROTOCOL"), "missing access token")
+    check(refusedAs<TokenSet>(TokenSetParse("not json"), "PROTOCOL"), "garbage")
+}
+
+test "accounts read back as they were saved" {
+    const path = values.JoinPath([freshFolder(), "private", "accounts.json"])
+    const store = NewAccountStore(path)
+    const record = NewAccountRecord()
+    record.SetIdValue(store.NewId())
+    record.SetProvider("nextcloud")
+    record.SetIdentity("alice")
+    record.SetServer("https://cloud.example")
+    record.SetCapabilities(cells.TextsOf(["calendar", "contacts", "files"]))
+    record.SetEnabled(cells.TextsOf(["calendar", "files"]))
+    record.Endpoints().Set("caldav", "https://cloud.example/remote.php/dav/")
+    store.Accounts().Add(record)
+    discard accepted<bool>(store.Save())
+    const again = NewAccountStore(path)
+    const back = again.Find(record.IdValue())
+    check(!back.IsNull() && back.Identity() == "alice" && back.Server() == "https://cloud.example", "fields")
+    check(back.Capabilities().Size() == 3 && back.HasCapability("contacts"), "capabilities")
+    check(back.Enabled().Size() == 2 && !back.Enabled().Contains("contacts"), "enabled")
+    check(back.Endpoint("caldav", "") == "https://cloud.example/remote.php/dav/", "endpoint")
+    back.EnableCapability("contacts", true)
+    check(back.Enabled().Contains("contacts"), "enable")
+    back.EnableCapability("files", false)
+    check(!back.Enabled().Contains("files") && back.Enabled().Contains("calendar"), "disable keeps others")
+    check(!again.FindIdentity("nextcloud", "ALICE", "https://cloud.example").IsNull(), "identity lookup is case insensitive")
+    const shown = back.ToVariant(FindProvider("nextcloud"))
+    check(shown.At("icon").GetString() == "singularity-account-nextcloud", "variant icon")
+    check(shown.At("endpoints").IsOfType("a{ss}"), "variant endpoints")
+}
+
+fn modeOf(path String) u32 {
+    const found = gio.Stat(path) else { return 0 }
+    found.Mode & 511
+}
+
+test "the account list is private to its owner" {
+    const folder = freshFolder()
+    const path = values.JoinPath([strings.Copy(folder), "private", "accounts.json"])
+    discard accepted<bool>(NewAccountStore(path).Save())
+    check(modeOf(path) == 384, "file mode")
+    check(modeOf(values.DirectoryName(path)) == 448, "folder mode")
+}
+
+test "client files" {
+    const folder = freshFolder()
+    const path = values.JoinPath([strings.Copy(folder), "clients.json"])
+    writeText(path, "{\"google\":{\"installed\":{\"client_id\":\"g-id\",\"client_secret\":\"g-secret\",\"auth_uri\":\"http://127.0.0.1:18081/o/oauth2/v2/auth\",\"token_uri\":\"http://127.0.0.1:18081/token\"}},\"microsoft\":{\"client_id\":\"m-id\",\"tenant\":\"organizations\",\"endpoints\":{\"graph\":\"http://127.0.0.1:18084/v1.0/\",\"imap-port\":993}}}")
+    const google = NewOAuthClient()
+    google.SetProvider("google")
+    OAuthConfigApplyFile(google, path)
+    check(google.Configured() && google.ClientId() == "g-id" && google.ClientSecret() == "g-secret", "google installed format")
+    check(google.TokenUri() == "http://127.0.0.1:18081/token", "google token uri")
+    const microsoft = NewOAuthClient()
+    microsoft.SetProvider("microsoft")
+    OAuthConfigApplyFile(microsoft, path)
+    check(microsoft.ClientId() == "m-id" && microsoft.ClientSecret() == "", "microsoft public client")
+    check(strings.Contains(microsoft.AuthUri(), "/organizations/oauth2/v2.0/authorize"), "tenant")
+    check(microsoft.Endpoints().At("graph") == "http://127.0.0.1:18084/v1.0/" && microsoft.Endpoints().At("imap-port") == "993", "endpoint overrides")
+    const none = NewOAuthClient()
+    none.SetProvider("google")
+    OAuthConfigApplyFile(none, values.JoinPath([strings.Copy(folder), "missing.json"]))
+    check(!none.Configured(), "missing file leaves it unconfigured")
+}
+
+test "which client file wins" {
+    const folder = useFreshConfig()
+    const dist = values.JoinPath([strings.Copy(folder), "singularity", "oauth-clients.json"])
+    writeText(dist, "{\"google\":{\"client_id\":\"dist-id\",\"client_secret\":\"dist-secret\"}}")
+    check(OAuthConfigKindOf("/etc/singularity/oauth-clients.json") == "system", "etc is system")
+    check(OAuthConfigKindOf(OAuthConfigUserPath()) == "user", "user path")
+    const system = NewOAuthClient()
+    system.SetProvider("google")
+    OAuthConfigApplyFile(system, "/etc/singularity/oauth-clients.json")
+    const fallback = if system.Configured() { "system" } else { "distribution" }
+    const first = OAuthConfigLoad("google")
+    check(first.SourceKind() == fallback && (system.Configured() || (first.ClientId() == "dist-id" && first.Source() == dist)), "distribution file")
+    discard accepted<bool>(OAuthConfigStoreUser("google", "user-id", "user-secret"))
+    check(modeOf(OAuthConfigUserPath()) == 384, "client file mode")
+    const second = OAuthConfigLoad("google")
+    check(second.ClientId() == "user-id" && second.ClientSecret() == "user-secret" && second.SourceKind() == "user", "user override wins")
+    discard accepted<bool>(OAuthConfigStoreUser("google", "", ""))
+    const third = OAuthConfigLoad("google")
+    check(third.SourceKind() == fallback, "removing the override falls back")
+    const shown = FindProvider("google").ToVariant(third.Configured(), third)
+    check(shown.At("client-source").GetString() == fallback, "variant source")
+    check(!shown.Has("client-secret"), "secret never exported")
+}
+
+test "tokens of media servers" {
+    const client = NewOAuthClient()
+    check(SpotifyPort(client) == 43019 && SpotifyRedirect(43019) == "http://127.0.0.1:43019/callback", "spotify fixed redirect")
+    client.Endpoints().Set("redirect-port", "40111")
+    check(SpotifyPort(client) == 40111, "spotify redirect port override")
+    check(OAuthConfigUserOnly("spotify") && !OAuthConfigUserOnly("google"), "spotify client only from the user")
+    check(strings.Contains(SubsonicQuery("a b", "pw", "salt"), "u=a%20b&t=" + platform.ComputeForText(platform.ChecksumType.Md5, "pwsalt")), "subsonic token")
+}
+
+test "bus names of errors" {
+    check(BusErrorOf(kit.AccountsFault("NOT_FOUND", "x")) == "dev.sinty.Accounts.Error.NotFound", "not found")
+    check(BusErrorOf(kit.AccountsFault("NEEDS_REAUTH", "x")) == "dev.sinty.Accounts.Error.NeedsReauth", "needs reauth")
+    check(BusErrorOf(kit.AccountsFault("INVALID", "x")) == "dev.sinty.Accounts.Error.Invalid", "invalid")
+}
