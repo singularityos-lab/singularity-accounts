@@ -327,12 +327,13 @@ struct AccountStore implements cells.Handle<AccountStore> {
     }
 
     fn NewId(self) String {
-        while true {
-            const id = cells.Substring(values.Replaced(values.NewUuid(), "-", ""), 0, 12)
-            if self.Find(id).IsNull() return id
-        }
+        var id = shortId()
+        while !self.Find(id).IsNull() { id = shortId() }
+        id
     }
 }
+
+fn shortId() String { cells.Substring(values.Replaced(values.NewUuid(), "-", ""), 0, 12) }
 
 fn NoAccountStore() AccountStore { AccountStore { cell = cells.NullCell<accountStoreData>() } }
 

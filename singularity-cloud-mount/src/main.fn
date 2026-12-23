@@ -14,7 +14,7 @@ fn wakeCode() u64 { 1 }
 
 fn quitCode() u64 { 2 }
 
-fn quitOn(signum i32, emitter sit.Emitter) void {
+fn quitOn(signum i32, emitter sinty.Emitter) void {
     discard sit.UnixSignalAdd(0, signum, fn() bool capture(emitter) {
         emitter.Emit(quitCode())
         false

@@ -125,10 +125,10 @@ fn OAuthConfigStr(o jsondoc.Object, key String) String {
     if !o.HasMember(key) return ""
     const n = o.GetMember(key)
     if n.GetNodeType() != jsondoc.NodeType.Value return ""
-    const v = n
-    if v.GetValueKind() == jsondoc.ValueKind.Text return cells.OrEmpty(n.GetString())
-    if v.GetValueKind() == jsondoc.ValueKind.Int return format.I64(n.GetInt())
-    if v.GetValueKind() == jsondoc.ValueKind.Bool {
+    const kind = n.GetValueKind()
+    if kind == jsondoc.ValueKind.Text return cells.OrEmpty(n.GetString())
+    if kind == jsondoc.ValueKind.Int return format.I64(n.GetInt())
+    if kind == jsondoc.ValueKind.Bool {
         return "true" if n.GetBoolean() else "false"
     }
     return ""
@@ -336,7 +336,7 @@ fn OAuthConfigStoreUser(provider String, clientId String, clientSecret String) R
     } else {
         root.SetObjectMember(provider, entry)
     }
-    const node = jsondoc.NewNode(jsondoc.NodeType.Object)
+    var node = jsondoc.NewNode(jsondoc.NodeType.Object)
     node.SetObject(root)
     const gen = jsondoc.NewGenerator()
     gen.SetPretty(true)

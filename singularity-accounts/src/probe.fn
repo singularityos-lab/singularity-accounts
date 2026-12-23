@@ -260,15 +260,17 @@ struct MailProbe implements cells.Handle<MailProbe> {
     fn ImapCommand(self, tag String, command String) Result<String, values.Fault> {
         const done = self.WriteLine(tag + " " + command) else fault { return .Err(fault) }
         discard done
-        while true {
+        var reply Option<String> = .None
+        while reply.IsNone() {
             const line = self.ReadLine() else fault { return .Err(fault) }
             if strings.StartsWith(line, "+") {
                 const answered = self.WriteLine("") else fault { return .Err(fault) }
                 discard answered
                 continue
             }
-            if strings.StartsWith(line, tag + " ") return .Ok(cells.Substring(line, cells.Length(tag) + 1, -1))
+            if strings.StartsWith(line, tag + " ") { reply = .Some(cells.Substring(line, cells.Length(tag) + 1, -1)) }
         }
+        .Ok(cells.OrEmpty(reply))
     }
 
     fn ImapLogin(self, port u16, security String, user String, secret String, mechanism String) Result<bool, values.Fault> {
@@ -300,10 +302,12 @@ struct MailProbe implements cells.Handle<MailProbe> {
     }
 
     fn SmtpReply(self) Result<String, values.Fault> {
-        while true {
+        var reply Option<String> = .None
+        while reply.IsNone() {
             const line = self.ReadLine() else fault { return .Err(fault) }
-            if cells.Length(line) <= 3 || cells.ByteAt(line, 3) != 45 return .Ok(line)
+            if cells.Length(line) <= 3 || cells.ByteAt(line, 3) != 45 { reply = .Some($line) }
         }
+        .Ok(cells.OrEmpty(reply))
     }
 
     fn SmtpCommand(self, line String) Result<String, values.Fault> {

@@ -112,7 +112,7 @@ struct Service implements cells.Handle<Service> {
 
     fn revise(self, id String) void {
         const next = self.Revision(id) + 1
-        self.revisions().Set(id, next)
+        self.revisions().Set(strings.Copy(id), next)
     }
 
     fn required(self, id String) Result<AccountRecord, values.Fault> {
@@ -191,8 +191,8 @@ struct Service implements cells.Handle<Service> {
     }
 
     fn keepToken(self, key String, token String, until i64) void {
-        self.tokens().Set(key, strings.Copy(token))
-        self.expiry().Set(key, until)
+        self.tokens().Set(strings.Copy(key), strings.Copy(token))
+        self.expiry().Set(strings.Copy(key), until)
     }
 
     fn dropTokens(self, id String) void {
@@ -214,7 +214,7 @@ struct Service implements cells.Handle<Service> {
         const resource = ResourceFor(record.Provider(), capability)
         const key = id + "|" + resource
         if refresh { self.dropToken(key) }
-        while self.refreshing().Contains(key) { fibers.Sleep(50) }
+        while self.refreshing().Has(key) { fibers.Sleep(50) }
         const still = self.requireCredentials(id, capability, .Some(revision)) else fault { return .Err(fault) }
         discard still
         const now = nowSeconds()
@@ -222,7 +222,7 @@ struct Service implements cells.Handle<Service> {
         if self.tokens().Has(key) && until > now + 30 {
             return .Ok(AccessToken { Token = self.tokens().At(key) ExpiresIn = values.IntOfI64(until - now) })
         }
-        discard self.refreshing().Add(key)
+        discard self.refreshing().Add(strings.Copy(key))
         const answer = self.refreshToken(record, capability, resource, key, revision)
         discard self.refreshing().Remove(key)
         answer
@@ -260,7 +260,7 @@ struct Service implements cells.Handle<Service> {
         const life = lifeOf(fresh)
         self.keepToken(key, fresh.AccessToken(), nowSeconds() + i64.From(life))
         self.clearAttention(record)
-        if resource == "mail" && LegacyImapMail(record) && self.mailProbed().Add(id) {
+        if resource == "mail" && LegacyImapMail(record) && self.mailProbed().Add(strings.Copy(id)) {
             const current = if fresh.RefreshToken() != "" { fresh.RefreshToken() } else { secret }
             const owner = self.Clone()
             const moved = record.Clone()
@@ -304,7 +304,7 @@ struct Service implements cells.Handle<Service> {
             const still = self.requireCredentials(id, capability, .Some(revision)) else fault { return .Err(fault) }
             discard still
             const user = if capability == "mail" { record.Endpoint("imap-user", record.Identity()) } else { record.Identity() }
-            return .Ok(Credentials { Username = user Secret = token.Token Mechanism = "oauth2" })
+            return .Ok(Credentials { Username = user Secret = strings.Copy(token.Token) Mechanism = "oauth2" })
         }
         const kept = LookupSecret(id, "password") else fault { return .Err(fault) }
         const still = self.requireCredentials(id, capability, .Some(revision)) else fault { return .Err(fault) }
@@ -404,7 +404,7 @@ struct Service implements cells.Handle<Service> {
         record.SetEnabled(DefaultEnabled(record.Provider(), record.Capabilities()))
         const stored = StoreSecret(record, "password", secret) else fault { return .Err(fault) }
         discard stored
-        self.store().Accounts().Add(record)
+        self.store().Accounts().Add(record.Clone())
         const saved = self.persist() else fault { return .Err(fault) }
         discard saved
         self.tell(.AccountAdded(record.IdValue()))
@@ -471,7 +471,7 @@ struct Service implements cells.Handle<Service> {
         flow.SetReauthId(again)
         const url = flow.Start() else fault { return .Err(fault) }
         const id = flow.IdValue()
-        self.flows().Set(id, flow.Clone())
+        self.flows().Set(strings.Copy(id), flow.Clone())
         const owner = self.Clone()
         const watched = flow.Clone()
         discard flow.OnCompleted(fn(result SignInResult, problem String) void capture($owner, $watched) {
@@ -581,7 +581,7 @@ struct Service implements cells.Handle<Service> {
 
     fn keepAccount(self, record AccountRecord, created bool) Result<bool, values.Fault> {
         record.SetAttention("")
-        if created { self.store().Accounts().Add(record) }
+        if created { self.store().Accounts().Add(record.Clone()) }
         const saved = self.persist() else fault { return .Err(fault) }
         discard saved
         if created { self.tell(.AccountAdded(record.IdValue())) } else { self.tell(.AccountChanged(record.IdValue())) }
@@ -705,7 +705,7 @@ fn settingOf(settings appcore.Variant, name String, fallback String) String {
 fn applyOrganization(record AccountRecord, client OAuthClient, created bool) void {
     record.SetServer(cells.Or(client.Endpoints().Get("issuer"), record.Server()))
     for name in ["sinty-cloud", "files-api", "sinty-it"] { discard record.Endpoints().Unset(name) }
-    for name in client.Endpoints().Keys().Items() { record.Endpoints().Set(name, client.Endpoints().At(name)) }
+    for name in client.Endpoints().Keys().Items() { record.Endpoints().Set(strings.Copy(name), client.Endpoints().At(name)) }
     const offered = cells.Texts()
     if record.Endpoints().Has("sinty-cloud") { offered.Add("files") }
     if record.Endpoints().Has("sinty-it") { offered.Add("devices") }

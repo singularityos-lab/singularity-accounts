@@ -133,7 +133,7 @@ fn prepareDav(record AccountRecord, settings appcore.Variant, secret String) Res
     record.SetCapabilities(uses)
     record.SetServer(server)
     record.SetIdentity(user)
-    points.Set("dav-user", user)
+    points.Set("dav-user", strings.Copy(user))
     .Ok(true)
 }
 

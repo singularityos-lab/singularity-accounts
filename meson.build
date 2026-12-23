@@ -9,6 +9,14 @@ foundation_binary_dir = get_option('foundation_binary_dir')
 programs = ['singularity-accounts', 'singularity-accounts-signin']
 
 fs = import('fs')
+if foundation_binary_dir != ''
+  mounts = fs.is_file(foundation_binary_dir / 'singularity-cloud-mount')
+else
+  mounts = dependency('fuse3', version: '>= 3.10', required: false).found()
+endif
+if mounts
+  programs += 'singularity-cloud-mount'
+endif
 python3 = find_program('python3')
 oauth_clients_file = get_option('oauth_clients_file')
 
@@ -123,7 +131,11 @@ elif foundation_binary_dir == ''
       command: [python3, clients_script, '@OUTPUT@'],
     )
   endif
-  headers = run_command('pkg-config', '--cflags-only-I', 'gobject-2.0', 'fuse3',
+  header_packages = ['gobject-2.0']
+  if mounts
+    header_packages += 'fuse3'
+  endif
+  headers = run_command(['pkg-config', '--cflags-only-I'] + header_packages,
     check: true).stdout().strip()
   build_env = environment()
   build_env.prepend('CPATH', meson.current_build_dir() + ':' + headers.replace('-I', '').replace(' ', ':'))

@@ -5,6 +5,7 @@ import sinty
 import sinty.cells
 import sinty.i18n
 import sinty.values
+import sit
 import std.io
 import std.text
 import texts
@@ -51,10 +52,23 @@ struct signInProgram implements sinty.AppState<signInProgram> {
     fn Message(&self, code u64, $item Option<sinty.EventItem>) void {
         discard item
         if code != cancelCode() return
-        match self.window {
-            Some(window): window.CancelAndClose()
-            None: {}
-        }
+        cancelWindow(self.window)
+    }
+
+    fn WindowKind(&self, window sit.Window) String {
+        discard window
+        ""
+    }
+
+    fn SaveWindow(&self, window sit.Window) sinty.Variant {
+        discard window
+        sinty.VariantTuple0()
+    }
+
+    fn RebuildWindow(&self, kind String, data sinty.Variant) Option<sit.Window> {
+        discard kind
+        discard data
+        .None
     }
 
     fn HasMigration(self) bool { false }
@@ -64,6 +78,13 @@ struct signInProgram implements sinty.AppState<signInProgram> {
     fn RestoreModel(&self, model sinty.Variant) Result<void, sinty.MigrationError> {
         discard model
         .Ok
+    }
+}
+
+fn cancelWindow(window Option<SignInWindow>) void {
+    match window {
+        Some(shown): shown.CancelAndClose()
+        None: {}
     }
 }
 

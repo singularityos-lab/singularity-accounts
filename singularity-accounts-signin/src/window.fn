@@ -136,7 +136,7 @@ struct SignInWindow {
     }
 
     fn followBus(self) void {
-        const bus = sinty.SessionBus() else problem {
+        const bus = sinty.SessionBusResult() else problem {
             self.showStatus("dialog-error", kit.Tr("Online Accounts Unavailable"), problem, false)
             return
         }
@@ -170,7 +170,7 @@ struct SignInWindow {
             NewWindow: true
             Response: { return .Undecided }
         }
-        const uri = request.Navigation.Uri
+        const uri = text.Copy(request.Navigation.Uri)
         match PageStepOf(uri, self.redirect, self.request.IsLocal(), fresh) {
             Show: .Undecided
             Answer: {
@@ -211,7 +211,7 @@ struct SignInWindow {
         if self.handedOver.Get() return
         self.handedOver.Set(true)
         self.showStatus(self.request.ProviderIcon, kit.Tr("Finishing Sign-In"), i18n.Fill1(kit.Tr("Checking the answer from %s."), self.request.ProviderName), false)
-        const bus = sinty.SessionBus() else problem {
+        const bus = sinty.SessionBusResult() else problem {
             self.refused(problem)
             return
         }
@@ -244,7 +244,7 @@ struct SignInWindow {
     }
 
     fn showBlocked(self) void {
-        const name = self.request.ProviderName
+        const name = text.Copy(self.request.ProviderName)
         self.status.SetIconName(self.request.ProviderIcon)
         self.status.SetTitle(i18n.Fill1(kit.Tr("Use Your Browser for %s"), name))
         self.status.SetDescription(i18n.Fill1(kit.Tr("%s does not allow signing in from this window. Continue in your browser; if it shows an error page after you approve, copy its address into Settings."), name))
