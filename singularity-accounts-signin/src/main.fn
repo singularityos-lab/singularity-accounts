@@ -127,12 +127,14 @@ fn main(args [String]) i32 {
     }
     const outcome = values.NewVar<SignInOutcome>(.Usual, fn(value SignInOutcome) SignInOutcome { value })
     const told = outcome.Clone()
-    const status = sinty.RunApp<signInProgram>(appId(), "singularity-accounts-signin", kit.Tr("Online Accounts"), false, args, fn(host sinty.AppHost) signInProgram capture($request, $told) {
+    const status = sinty.ServeApp<signInProgram>(appId(), "singularity-accounts-signin", kit.Tr("Online Accounts"), false, args, fn(host sinty.AppHost) signInProgram capture($request, $told) {
         signInProgram { host = host request = request.Clone() outcome = told.Clone() window = .None }
     })
-    match outcome.Get() {
+    const code = match outcome.Get() {
         Usual: status
         Cancelled: 1
         Browser: 3
     }
+    sit.EndProcess(code)
+    code
 }
