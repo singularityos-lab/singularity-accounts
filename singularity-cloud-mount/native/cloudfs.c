@@ -325,6 +325,7 @@ cm_reply_dir(CmRequest *request)
 static void
 ll_init(void *userdata, struct fuse_conn_info *conn)
 {
+    (void)userdata;
     fuse_set_feature_flag(conn, FUSE_CAP_ATOMIC_O_TRUNC);
 }
 
@@ -342,12 +343,16 @@ ll_lookup(fuse_req_t req, fuse_ino_t parent, const char *name)
 static void
 ll_forget(fuse_req_t req, fuse_ino_t ino, uint64_t nlookup)
 {
+    (void)ino;
+    (void)nlookup;
     fuse_reply_none(req);
 }
 
 static void
 ll_forget_multi(fuse_req_t req, size_t count, struct fuse_forget_data *forgets)
 {
+    (void)count;
+    (void)forgets;
     fuse_reply_none(req);
 }
 
@@ -453,6 +458,7 @@ ll_flush(fuse_req_t req, fuse_ino_t ino, struct fuse_file_info *fi)
 static void
 ll_fsync(fuse_req_t req, fuse_ino_t ino, int datasync, struct fuse_file_info *fi)
 {
+    (void)datasync;
     CmRequest *r = new_request(req, CM_OP_FSYNC, ino);
     if (r == NULL)
         return;
