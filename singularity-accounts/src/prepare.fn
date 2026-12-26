@@ -280,7 +280,7 @@ fn prepareExchange(record AccountRecord, settings appcore.Variant, user String, 
     if probe.Status() == 401 {
         const challenge = cells.OrEmpty(probe.Headers().GetList("WWW-Authenticate"))
         if strings.Contains(challenge, "NTLM") && !strings.Contains(challenge, "Basic") {
-            return .Err(kit.AccountsFault("AUTH_FAILED", kit.Tr("The Exchange server only accepts Windows (NTLM) sign-in, which Singularity cannot check yet")))
+            return .Err(kit.AccountsFault("AUTH_FAILED", kit.Tr("The Exchange server only accepts Windows (NTLM) sign-in, which Sinty cannot check yet")))
         }
         return .Err(refusedPassword())
     }

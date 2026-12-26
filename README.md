@@ -2,9 +2,9 @@
 
 > [!IMPORTANT]
 > Report bugs and request features in the
-> [Singularity Desktop tracker](https://github.com/singularityos-lab/singularity-desktop/issues/new/choose).
+> [Sinty Desktop tracker](https://github.com/singularityos-lab/singularity-desktop/issues/new/choose).
 
-Online accounts for the [Singularity Desktop Environment](https://github.com/singularityos-lab): sign-in, credentials and cloud drives shared by the apps.
+Online accounts for the [Sinty Desktop Environment](https://github.com/singularityos-lab): sign-in, credentials and cloud drives shared by the apps.
 
 ## Requirements
 
