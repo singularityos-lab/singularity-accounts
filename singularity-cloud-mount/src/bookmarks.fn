@@ -30,7 +30,7 @@ fn writeBookmarks(lines cells.List<String>) void {
     discard written
 }
 
-fn bookmarkPath(line String) Option<String> { gio.FileUriPath(cells.Split(line, " ", 2).At(0)) }
+fn bookmarkPath(line String) Option<String> { gio.FileUriPath(cells.Substring(line, 0, cells.IndexOf(line, " ", 0))) }
 
 fn bookmarkLeadsTo(line String, path String) bool {
     match bookmarkPath(line) {
