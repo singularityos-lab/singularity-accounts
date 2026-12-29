@@ -59,7 +59,7 @@ test "a disabled use is refused before the keyring is asked" {
         const uses = if id == "unsupported" { cells.TextsOf(["files", "photos"]) } else { cells.TextsOf(["mail", "photos"]) }
         record.SetCapabilities(uses)
         record.SetEnabled(if id == "disabled" { cells.TextsOf(["photos"]) } else { uses.Copy() })
-        store.Accounts().Add(record)
+        store.Accounts().Add(record.Clone())
     }
     const accounts = NewService(store)
     for record in store.Accounts().Items() {
@@ -99,7 +99,7 @@ fn tokenServer(requested cells.List<String>, mail values.Var<bool>, imap values.
     server.AddHandler("/token", fn(message appcore.ServerMessage, path String, query cells.Map<String, String>) void capture($asked, $mailOn, $imapOn) {
         const scope = cells.OrEmpty(formOf(message).Get("scope"))
         const old = strings.Contains(scope, "outlook.office.com")
-        asked.Add(scope)
+        asked.Add(strings.Copy(scope))
         if (old && !imapOn.Get()) || (!old && !mailOn.Get()) {
             respondJson(message, 400, "{\"error\":\"invalid_grant\",\"error_description\":\"AADSTS65001 consent required\"}")
             return
@@ -131,7 +131,7 @@ test "Microsoft mail moves to Graph and back" {
     const chosen = microsoftRecord("chosen", "imap")
     chosen.Endpoints().Set("mail-fallback", "imap")
     const fresh = microsoftRecord("fresh", "graph")
-    for record in [old.Clone(), refused.Clone(), chosen.Clone(), fresh.Clone()] { store.Accounts().Add(record) }
+    for record in [old.Clone(), refused.Clone(), chosen.Clone(), fresh.Clone()] { store.Accounts().Add(record.Clone()) }
     const accounts = NewService(store)
     const requested = cells.Texts()
     const mail = values.NewFlagVar(true)
@@ -184,7 +184,7 @@ test "Microsoft mail moves to Graph and back" {
     const google = accountOf("google", "oauth2", "")
     google.SetIdValue("google")
     google.SetCapabilities(cells.TextsOf(["mail"]))
-    store.Accounts().Add(google)
+    store.Accounts().Add(google.Clone())
     check(refusedAs<bool>(accounts.SetCapabilityEnabled("google", MicrosoftImapFallback(), true), "INVALID"), "only Microsoft accounts have the IMAP fallback")
     const again = microsoftRecord("resign", "")
     again.Endpoints().Set("granted-scopes", "https://graph.microsoft.com/Mail.ReadWrite https://graph.microsoft.com/Mail.Send")
@@ -249,7 +249,7 @@ test "a refresh does not outlive a disabled use" {
     record.SetCapabilities(cells.TextsOf(["mail", "files"]))
     record.SetEnabled(cells.TextsOf(["mail", "files"]))
     UseImapMail(record)
-    store.Accounts().Add(record)
+    store.Accounts().Add(record.Clone())
     const accounts = NewService(store)
     discard accepted<bool>(StoreSecret(record, "refresh-token", "synthetic-refresh-token"))
     const requests = values.NewIntVar(0)
@@ -271,7 +271,8 @@ test "a refresh does not outlive a disabled use" {
     writeText(OAuthConfigUserPath(), "{\"microsoft\":{\"client_id\":\"synthetic-client\",\"token_uri\":\"" + addressOf(server) + "/token\"}}")
     const id = record.IdValue()
     for use in ["mail", "mail-graph", "files"] {
-        const first = accepted<AccessToken>(accounts.GetAccessToken(id, use, false)).Token
+        const warm = accepted<AccessToken>(accounts.GetAccessToken(id, use, false))
+        const first = strings.Copy(warm.Token)
         var count = requests.Get()
         check(accepted<AccessToken>(accounts.GetAccessToken(id, use, false)).Token == first && requests.Get() == count, "cache is warm for " + use)
         const toggle = if use == "files" { "files" } else { "mail" }
@@ -310,7 +311,7 @@ test "the next refresh moves old mail" {
     discard useFreshConfig()
     const store = emptyStore()
     const old = microsoftRecord("refresh-legacy", "")
-    store.Accounts().Add(old)
+    store.Accounts().Add(old.Clone())
     const accounts = NewService(store)
     discard accepted<bool>(StoreSecret(old, "refresh-token", "fixture-refresh"))
     const scopes = cells.Texts()

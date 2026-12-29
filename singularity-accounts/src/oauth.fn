@@ -393,6 +393,12 @@ struct TokenSet implements cells.Handle<TokenSet> {
         return ""
     }
 
+    fn Subject(self) String {
+        const claims = TokenSetJwtClaims(self.IdToken())
+        if claims.IsNull() return ""
+        textMember(claims, "sub")
+    }
+
     fn DisplayName(self) String {
         const claims = TokenSetJwtClaims(self.IdToken())
         if claims.IsNull() return ""

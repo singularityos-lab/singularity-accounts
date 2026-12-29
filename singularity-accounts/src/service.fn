@@ -531,6 +531,16 @@ struct Service implements cells.Handle<Service> {
         self.finishOAuth(flow, result)
     }
 
+    fn knownPerson(self, flow SignInFlow, client OAuthClient, result SignInResult) Result<AccountRecord, values.Fault> {
+        const subject = subjectOf(result)
+        if flow.ReauthId() == "" return .Ok(self.store().FindSubject(cells.Or(client.Endpoints().Get("issuer"), ""), subject, result.Identity()))
+        const record = self.required(flow.ReauthId()) else fault { return .Err(fault) }
+        if !SamePerson(record, subject, result.Identity()) {
+            return .Err(kit.AccountsFault("INVALID", i18n.Fill2(kit.Tr("You signed in as %s, but this account is %s."), result.Identity(), record.Identity())))
+        }
+        .Ok(record)
+    }
+
     fn knownAccount(self, flow SignInFlow, identity String, server String) Result<AccountRecord, values.Fault> {
         if flow.ReauthId() == "" return .Ok(self.store().FindIdentity(flow.Provider(), identity, server))
         const record = self.required(flow.ReauthId()) else fault { return .Err(fault) }
@@ -543,7 +553,8 @@ struct Service implements cells.Handle<Service> {
     fn finishOAuth(self, flow SignInFlow, result SignInResult) Result<String, values.Fault> {
         const provider = flow.Provider()
         const client = if flow.IsOAuthFlow() { flow.AsOAuthFlow().Client() } else { OAuthConfigLoad(provider) }
-        const found = self.knownAccount(flow, result.Identity(), "") else fault { return .Err(fault) }
+        const search = if provider == "sinty" { self.knownPerson(flow, client, result) } else { self.knownAccount(flow, result.Identity(), "") }
+        const found = search else fault { return .Err(fault) }
         const created = found.IsNull()
         const record = if created { NewAccountRecord() } else { found.Clone() }
         if created {
@@ -557,7 +568,10 @@ struct Service implements cells.Handle<Service> {
             record.SetEnabled(DefaultCapabilities(provider))
             ApplyDefaults(record, client)
         }
-        if provider == "sinty" { applyOrganization(record, client, created) }
+        if provider == "sinty" {
+            applyOrganization(record, client, created)
+            applyPerson(record, result)
+        }
         if provider == "spotify" && result.Server() != "" { record.Endpoints().Set("spotify-product", result.Server()) }
         const tokens = result.Tokens()
         if !tokens.IsNull() && tokens.Scope() != "" { MergeGranted(record, tokens.Scope()) }
@@ -715,6 +729,18 @@ fn applyOrganization(record AccountRecord, client OAuthClient, created bool) voi
     }
     record.SetCapabilities(offered)
     record.SetEnabled(enabled)
+}
+
+fn subjectOf(result SignInResult) String {
+    const tokens = result.Tokens()
+    if tokens.IsNull() { "" } else { tokens.Subject() }
+}
+
+fn applyPerson(record AccountRecord, result SignInResult) void {
+    const subject = subjectOf(result)
+    if subject != "" { record.Endpoints().Set("subject", $subject) }
+    if record.DisplayName() == record.Identity() { record.SetDisplayName(result.Identity()) }
+    record.SetIdentity(result.Identity())
 }
 
 fn addOnce(list cells.List<String>, value String) void {

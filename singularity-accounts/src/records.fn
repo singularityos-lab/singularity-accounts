@@ -326,11 +326,26 @@ struct AccountStore implements cells.Handle<AccountStore> {
         return NoAccountRecord()
     }
 
+    /// Finds the account of a person of an organization, who can have a new name since.
+    fn FindSubject(self, server String, subject String, identity String) AccountRecord {
+        for r in self.Accounts().Items() {
+            if r.Provider() == "sinty" && r.Server() == server && SamePerson(r, subject, identity) return r.Clone()
+        }
+        return NoAccountRecord()
+    }
+
     fn NewId(self) String {
         var id = shortId()
         while !self.Find(id).IsNull() { id = shortId() }
         id
     }
+}
+
+/// Tells whether a sign-in belongs to an account. Accounts added before the organization gave IDs are known by name.
+fn SamePerson(record AccountRecord, subject String, identity String) bool {
+    const known = record.Endpoint("subject", "")
+    if known != "" && subject != "" return known == subject
+    values.Down(record.Identity()) == values.Down(identity)
 }
 
 fn shortId() String { cells.Substring(values.Replaced(values.NewUuid(), "-", ""), 0, 12) }
