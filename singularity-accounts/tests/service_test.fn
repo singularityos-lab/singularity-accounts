@@ -123,7 +123,9 @@ fn signInScope(accounts Service, id String) String {
     fieldOf(started.Url, "scope")
 }
 
-test "Microsoft mail moves to Graph and back" {
+test "Microsoft mail moves to Graph and back" { insideFiber(fn() void { microsoftMailMoves() }) }
+
+fn microsoftMailMoves() void {
     discard useFreshConfig()
     const store = emptyStore()
     const old = microsoftRecord("legacy", "")
@@ -199,7 +201,9 @@ fn discoveryText(issuer String, authorization String, offered String) String {
     "{\"issuer\":\"" + issuer + "\",\"authorization_endpoint\":\"" + authorization + "\",\"token_endpoint\":\"" + issuer + "/token\",\"sinty_services\":{" + offered + "}}"
 }
 
-test "an organization describes its sign-in" {
+test "an organization describes its sign-in" { insideFiber(fn() void { describesSignIn() }) }
+
+fn describesSignIn() void {
     const body = values.NewVar<String>("", fn(value String) String { strings.Copy(value) })
     const shown = body.Clone()
     const server = appcore.NewHttpServer("Organization fixture")
@@ -226,6 +230,21 @@ fn waitUntil($held fn() bool) bool {
     const end = values.MonotonicMicros() + 5000000
     while !held() && values.MonotonicMicros() < end { fibers.Sleep(10) }
     held()
+}
+
+/// Runs work where a request can wait for its answer while the fixture server of the same loop gives it,
+/// then lets cancelled sign-ins finish.
+fn insideFiber($work fn() void) void {
+    const done = values.NewVar<bool>(false, fn(value bool) bool { value })
+    const ended = done.Clone()
+    fibers.Start(fn() void capture($work, $ended) {
+        work()
+        ended.Set(true)
+    })
+    const end = values.MonotonicMicros() + 60000000
+    while !done.Get() && values.MonotonicMicros() < end { fibers.Sleep(10) }
+    fibers.Sleep(100)
+    check(done.Get(), "the requests ended")
 }
 
 fn askLater(accounts Service, id String, capability String, refresh bool, finished values.Var<i32>, denied values.Var<i32>) void {

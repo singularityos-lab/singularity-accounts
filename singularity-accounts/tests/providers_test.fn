@@ -169,7 +169,9 @@ fn recordAt(provider String, server String) AccountRecord {
     record
 }
 
-test "media servers check who signs in" {
+test "media servers check who signs in" { insideFiber(fn() void { mediaServersCheck() }) }
+
+fn mediaServersCheck() void {
     const server = mediaServer()
     const base = addressOf(server)
     const http = NewHttpProbe(false)

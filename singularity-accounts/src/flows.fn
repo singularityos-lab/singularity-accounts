@@ -213,6 +213,7 @@ struct SignInFlow implements cells.Handle<SignInFlow> {
         self.SetTimeoutId(0)
         self.Stop()
         self.EmitCompleted(result, errorMessage)
+        self.cell.Edit(fn(&data signInFlowData) void { data.completedEvent = cells.NewSignal<signInFlowCompleted>() })
     }
 
     fn Cancel(self) void {
@@ -384,7 +385,7 @@ struct OAuthFlow implements cells.Handle<OAuthFlow> {
         self.SetAnswered(true)
         if query.Has("error") {
             const problem = query.At("error")
-            self.Respond(msg, 200, kit.Tr("Sign-In Cancelled"), kit.Tr("Signed in. Close this tab."))
+            self.Respond(msg, 200, kit.Tr("Sign-In Cancelled"), kit.Tr("Nothing was signed in. Close this tab."))
             const told = cells.Or(query.Get("error_description"), problem)
             self.base.Finish(NoSignInResult(), if problem == "access_denied" { kit.Tr("Access was not granted.") } else { i18n.Fill1(kit.Tr("The provider reported an error: %s"), told) })
             return
