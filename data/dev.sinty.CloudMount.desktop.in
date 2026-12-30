@@ -1,7 +1,11 @@
 [Desktop Entry]
 Type=Application
 Name=Online Account Drives
+Name[es]=Unidades de cuentas en línea
+Name[it]=Dischi degli account online
 Comment=Shows the files of online accounts as folders
+Comment[es]=Muestra los archivos de las cuentas en línea como carpetas
+Comment[it]=Mostra i file degli account online come cartelle
 Exec=@libexecdir@/singularity-cloud-mount
 NoDisplay=true
 OnlyShowIn=Singularity;

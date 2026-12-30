@@ -161,6 +161,9 @@ else
   endforeach
 endif
 
+i18n = import('i18n')
+subdir('po')
+
 install_data('data/dev.sinty.AccountsSignIn.desktop', install_dir: get_option('datadir') / 'applications')
 
 mount_conf = configuration_data()

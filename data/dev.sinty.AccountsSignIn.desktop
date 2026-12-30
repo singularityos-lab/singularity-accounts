@@ -1,7 +1,11 @@
 [Desktop Entry]
 Type=Application
 Name=Online Accounts
+Name[es]=Cuentas en línea
+Name[it]=Account online
 Comment=Sign in to an online account
+Comment[es]=Inicia sesión en una cuenta en línea
+Comment[it]=Accedi a un account online
 Icon=singularity-account-generic
 Exec=singularity-accounts-signin
 NoDisplay=true

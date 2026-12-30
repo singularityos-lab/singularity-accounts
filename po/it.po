@@ -1,0 +1,436 @@
+msgid ""
+msgstr ""
+"Project-Id-Version: singularity-accounts\n"
+"Language: it\n"
+"MIME-Version: 1.0\n"
+"Content-Type: text/plain; charset=UTF-8\n"
+"Content-Transfer-Encoding: 8bit\n"
+"Plural-Forms: nplurals=2; plural=(n != 1);\n"
+
+#, c-format
+msgid "%s answered for another organization"
+msgstr "%s ha risposto per un'altra organizzazione"
+
+#, c-format
+msgid "%s closed the connection"
+msgstr "%s ha chiuso la connessione"
+
+#, c-format
+msgid "%s did not answer like a Nextcloud server"
+msgstr "%s non ha risposto come un server Nextcloud"
+
+#, c-format
+msgid "%s does not allow signing in from this window. Continue in your browser; if it shows an error page after you approve, copy its address into Settings."
+msgstr "%s non permette l'accesso da questa finestra. Continua nel browser; se dopo l'approvazione mostra una pagina di errore, copiane l'indirizzo in Impostazioni."
+
+#, c-format
+msgid "%s does not offer %s"
+msgstr "%s non offre %s"
+
+#, c-format
+msgid "%s does not offer IMAP and SMTP as a fallback"
+msgstr "%s non offre IMAP e SMTP come alternativa"
+
+#, c-format
+msgid "%s does not offer STARTTLS"
+msgstr "%s non offre STARTTLS"
+
+#, c-format
+msgid "%s does not use an OAuth client"
+msgstr "%s non usa un client OAuth"
+
+#, c-format
+msgid "%s does not use tokens"
+msgstr "%s non usa token"
+
+#, c-format
+msgid "%s is already added"
+msgstr "%s è già stato aggiunto"
+
+#, c-format
+msgid "%s is not a Jellyfin server"
+msgstr "%s non è un server Jellyfin"
+
+#, c-format
+msgid "%s is not a Nextcloud or ownCloud server"
+msgstr "%s non è un server Nextcloud o ownCloud"
+
+#, c-format
+msgid "%s is not a Nextcloud server, or it is too old for browser sign-in. Use an app password instead."
+msgstr "%s non è un server Nextcloud, o è troppo vecchio per l'accesso dal browser. Usa una password per app."
+
+#, c-format
+msgid "%s is not a Sinty organization"
+msgstr "%s non è un'organizzazione Sinty"
+
+#, c-format
+msgid "%s is not a Subsonic or Navidrome server"
+msgstr "%s non è un server Subsonic o Navidrome"
+
+#, c-format
+msgid "%s is not an IMAP server"
+msgstr "%s non è un server IMAP"
+
+#, c-format
+msgid "%s is not an SMTP server"
+msgstr "%s non è un server SMTP"
+
+#, c-format
+msgid "%s sent an unexpected answer"
+msgstr "%s ha inviato una risposta inattesa"
+
+#, c-format
+msgid "%s sent sign-in addresses outside the organization"
+msgstr "%s ha inviato indirizzi di accesso esterni all'organizzazione"
+
+#, c-format
+msgid "%s signs in through the browser"
+msgstr "Per %s si accede dal browser"
+
+msgid "Access was not granted."
+msgstr "L'accesso non è stato concesso."
+
+#, c-format
+msgid "Accounts of type %s cannot be added with a password"
+msgstr "Gli account di tipo %s non si possono aggiungere con una password"
+
+#, c-format
+msgid "Accounts of type %s do not sign in through the browser"
+msgstr "Per gli account di tipo %s non si accede dal browser"
+
+msgid "Any CalDAV or CardDAV server"
+msgstr "Qualsiasi server CalDAV o CardDAV"
+
+msgid "Any WebDAV file server"
+msgstr "Qualsiasi server di file WebDAV"
+
+msgid "Any mail account with its server details"
+msgstr "Qualsiasi account di posta con i dati del suo server"
+
+msgid "Browse your Spotify library and control playback on your devices. Needs your own developer client ID."
+msgstr "Sfoglia la tua libreria Spotify e controlla la riproduzione sui tuoi dispositivi. Serve un tuo client ID da sviluppatore."
+
+msgid "Calendar and Contacts (CalDAV, CardDAV)"
+msgstr "Calendario e contatti (CalDAV, CardDAV)"
+
+msgid "Calendars, contacts, tasks and files on a Nextcloud server"
+msgstr "Calendari, contatti, attività e file su un server Nextcloud"
+
+msgid "Calendars, contacts, tasks and files on an ownCloud server"
+msgstr "Calendari, contatti, attività e file su un server ownCloud"
+
+msgid "Can't Open the Sign-In Page"
+msgstr "Impossibile aprire la pagina di accesso"
+
+#, c-format
+msgid "Can't reach %s: %s"
+msgstr "Impossibile raggiungere %s: %s"
+
+#, c-format
+msgid "Can't reach the sign-in server: %s"
+msgstr "Impossibile raggiungere il server di accesso: %s"
+
+#, c-format
+msgid "Can't save the account list: %s"
+msgstr "Impossibile salvare l'elenco degli account: %s"
+
+#, c-format
+msgid "Can't start the sign-in listener: %s"
+msgstr "Impossibile avviare la ricezione dell'accesso: %s"
+
+msgid "Cancel"
+msgstr "Annulla"
+
+#, c-format
+msgid "Checking the answer from %s."
+msgstr "Verifica della risposta di %s."
+
+msgid "Close"
+msgstr "Chiudi"
+
+msgid "Enter a valid email address"
+msgstr "Inserisci un indirizzo email valido"
+
+msgid "Enter the address of your organization"
+msgstr "Inserisci l'indirizzo della tua organizzazione"
+
+msgid "Enter the incoming and outgoing servers"
+msgstr "Inserisci i server di posta in arrivo e in uscita"
+
+msgid "Enter the password"
+msgstr "Inserisci la password"
+
+msgid "Enter the server address"
+msgstr "Inserisci l'indirizzo del server"
+
+msgid "Enter the server address and user name"
+msgstr "Inserisci l'indirizzo del server e il nome utente"
+
+msgid "Files (WebDAV)"
+msgstr "File (WebDAV)"
+
+msgid "Finishing Sign-In"
+msgstr "Completamento dell'accesso"
+
+msgid "Keep a public history of the music you listen to"
+msgstr "Tieni una cronologia pubblica della musica che ascolti"
+
+#, c-format
+msgid "Keyring unavailable: %s"
+msgstr "Portachiavi non disponibile: %s"
+
+msgid "ListenBrainz did not accept the token"
+msgstr "ListenBrainz non ha accettato il token"
+
+msgid "Mail (IMAP and SMTP)"
+msgstr "Posta (IMAP e SMTP)"
+
+msgid "Mail and calendar on an Exchange server in your organization"
+msgstr "Posta e calendario su un server Exchange della tua organizzazione"
+
+msgid "Mail, calendar, contacts, tasks, Drive and Google Photos"
+msgstr "Posta, calendario, contatti, attività, Drive e Google Foto"
+
+msgid "Music and videos on your Jellyfin server"
+msgstr "Musica e video sul tuo server Jellyfin"
+
+msgid "Music on a Navidrome, Subsonic, Airsonic or gonic server"
+msgstr "Musica su un server Navidrome, Subsonic, Airsonic o gonic"
+
+msgid "Navidrome and Subsonic"
+msgstr "Navidrome e Subsonic"
+
+#, c-format
+msgid "No Exchange server found for %s. Enter the server name."
+msgstr "Nessun server Exchange trovato per %s. Inserisci il nome del server."
+
+msgid "Not Found"
+msgstr "Non trovato"
+
+msgid "Not a secure connection"
+msgstr "Connessione non sicura"
+
+msgid "Nothing was signed in. Close this tab."
+msgstr "Non è stato fatto nessun accesso. Chiudi questa scheda."
+
+msgid "Online Accounts"
+msgstr "Account online"
+
+msgid "Online Accounts Unavailable"
+msgstr "Account online non disponibili"
+
+#, c-format
+msgid "Online account %s (%s)"
+msgstr "Account online %s (%s)"
+
+msgid "Open in Your Browser"
+msgstr "Apri nel browser"
+
+msgid "Organization"
+msgstr "Organizzazione"
+
+msgid "Outlook.com and Microsoft 365 mail, calendar, contacts, To Do and OneDrive"
+msgstr "Posta, calendario, contatti, To Do e OneDrive di Outlook.com e Microsoft 365"
+
+#, c-format
+msgid "Port %u is in use by another program. Close it and sign in again."
+msgstr "La porta %u è usata da un altro programma. Chiudilo e accedi di nuovo."
+
+msgid "Proton Mail through Proton Mail Bridge"
+msgstr "Proton Mail tramite Proton Mail Bridge"
+
+#, c-format
+msgid "Secure connection to %s"
+msgstr "Connessione sicura con %s"
+
+#, c-format
+msgid "Secure connection to %s failed: %s"
+msgstr "Connessione sicura con %s non riuscita: %s"
+
+#, c-format
+msgid "Sign In to %s"
+msgstr "Accedi a %s"
+
+#, c-format
+msgid "Sign in to %s again in Settings"
+msgstr "Accedi di nuovo a %s in Impostazioni"
+
+#, c-format
+msgid "Sign in to %s again to allow %s"
+msgstr "Accedi di nuovo a %s per permettere %s"
+
+#, c-format
+msgid "Sign in to %s again to allow IMAP and SMTP"
+msgstr "Accedi di nuovo a %s per permettere IMAP e SMTP"
+
+msgid "Sign-In Cancelled"
+msgstr "Accesso annullato"
+
+msgid "Sign-In Failed"
+msgstr "Accesso non riuscito"
+
+msgid "Sign-in expired or revoked. Sign in again."
+msgstr "Accesso scaduto o revocato. Accedi di nuovo."
+
+msgid "Sign-in timed out. Try again."
+msgstr "Accesso scaduto. Riprova."
+
+msgid "Signed In"
+msgstr "Accesso eseguito"
+
+msgid "Signed in. Close this tab."
+msgstr "Accesso eseguito. Chiudi questa scheda."
+
+#, c-format
+msgid "Spotify did not say which account signed in (HTTP %u)"
+msgstr "Spotify non ha detto quale account ha eseguito l'accesso (HTTP %u)"
+
+#, c-format
+msgid "The Exchange server answered HTTP %u"
+msgstr "Il server Exchange ha risposto HTTP %u"
+
+msgid "The Exchange server only accepts Windows (NTLM) sign-in, which Sinty cannot check yet"
+msgstr "Il server Exchange accetta solo l'accesso Windows (NTLM), che Sinty non può ancora verificare"
+
+#, c-format
+msgid "The address %s is not valid"
+msgstr "L'indirizzo %s non è valido"
+
+msgid "The keyring failed to store the secret"
+msgstr "Il portachiavi non ha salvato il segreto"
+
+msgid "The mail server refused the user name or password"
+msgstr "Il server di posta ha rifiutato il nome utente o la password"
+
+msgid "The organization address must start with https://"
+msgstr "L'indirizzo dell'organizzazione deve iniziare con https://"
+
+#, c-format
+msgid "The organization answered HTTP %u"
+msgstr "L'organizzazione ha risposto HTTP %u"
+
+msgid "The outgoing mail server refused the user name or password"
+msgstr "Il server di posta in uscita ha rifiutato il nome utente o la password"
+
+#, c-format
+msgid "The password of %s is missing. Enter it again in Settings."
+msgstr "Manca la password di %s. Inseriscila di nuovo in Impostazioni."
+
+msgid "The provider did not grant offline access"
+msgstr "Il servizio non ha concesso l'accesso offline"
+
+msgid "The provider did not say which account signed in"
+msgstr "Il servizio non ha detto quale account ha eseguito l'accesso"
+
+#, c-format
+msgid "The provider rejected this system's registration (%s)"
+msgstr "Il servizio ha rifiutato la registrazione di questo sistema (%s)"
+
+#, c-format
+msgid "The provider reported an error: %s"
+msgstr "Il servizio ha segnalato un errore: %s"
+
+msgid "The provider sent no authorization code."
+msgstr "Il servizio non ha inviato un codice di autorizzazione."
+
+msgid "The reply belongs to another sign-in. Start again from Settings."
+msgstr "La risposta appartiene a un altro accesso. Ricomincia da Impostazioni."
+
+#, c-format
+msgid "The server answered HTTP %u"
+msgstr "Il server ha risposto HTTP %u"
+
+#, c-format
+msgid "The server did not answer as a CalDAV or CardDAV server (HTTP %u)"
+msgstr "Il server non ha risposto come server CalDAV o CardDAV (HTTP %u)"
+
+#, c-format
+msgid "The server did not answer as a WebDAV server (HTTP %u)"
+msgstr "Il server non ha risposto come server WebDAV (HTTP %u)"
+
+msgid "The server offers neither calendars nor address books"
+msgstr "Il server non offre né calendari né rubriche"
+
+#, c-format
+msgid "The server refused the connection (error %s)"
+msgstr "Il server ha rifiutato la connessione (errore %s)"
+
+msgid "The server refused the user name or password"
+msgstr "Il server ha rifiutato il nome utente o la password"
+
+#, c-format
+msgid "The server refused to start the sign-in (HTTP %u)"
+msgstr "Il server ha rifiutato di avviare l'accesso (HTTP %u)"
+
+msgid "The sign-in address is not valid"
+msgstr "L'indirizzo di accesso non è valido"
+
+msgid "The sign-in failed."
+msgstr "L'accesso non è riuscito."
+
+msgid "The sign-in server did not return a token"
+msgstr "Il server di accesso non ha restituito un token"
+
+#, c-format
+msgid "The sign-in server refused the request: %s"
+msgstr "Il server di accesso ha rifiutato la richiesta: %s"
+
+msgid "The sign-in server sent an unexpected answer"
+msgstr "Il server di accesso ha inviato una risposta inattesa"
+
+msgid "The sign-in was cancelled."
+msgstr "L'accesso è stato annullato."
+
+#, c-format
+msgid "There is no account %s"
+msgstr "L'account %s non esiste"
+
+#, c-format
+msgid "There is no browser sign-in %s waiting"
+msgstr "Nessun accesso dal browser %s in attesa"
+
+#, c-format
+msgid "There is no sign-in %s"
+msgstr "L'accesso %s non esiste"
+
+#, c-format
+msgid "This account does not offer %s"
+msgstr "Questo account non offre %s"
+
+msgid "This account does not offer Microsoft Graph mail"
+msgstr "Questo account non offre la posta di Microsoft Graph"
+
+msgid "This sign-in has already finished"
+msgstr "Questo accesso è già terminato"
+
+#, c-format
+msgid "This system has no registration for %s sign-in"
+msgstr "Questo sistema non ha una registrazione per l'accesso a %s"
+
+msgid "Too many redirects"
+msgstr "Troppi reindirizzamenti"
+
+msgid "Try Again"
+msgstr "Riprova"
+
+#, c-format
+msgid "Unknown account type %s"
+msgstr "Tipo di account sconosciuto: %s"
+
+#, c-format
+msgid "Use Your Browser for %s"
+msgstr "Usa il browser per %s"
+
+#, c-format
+msgid "You are signed in, but %s does not allow IMAP and SMTP. Mail keeps using Microsoft Graph."
+msgstr "Hai eseguito l'accesso, ma %s non permette IMAP e SMTP. La posta continua a usare Microsoft Graph."
+
+#, c-format
+msgid "You signed in as %s, but this account is %s."
+msgstr "Hai eseguito l'accesso come %s, ma questo account è %s."
+
+msgid "Your Account"
+msgstr "Il tuo account"
+
+msgid "Your organization's Sinty account: files on Sinty Cloud and device administration"
+msgstr "L'account Sinty della tua organizzazione: file su Sinty Cloud e amministrazione dei dispositivi"

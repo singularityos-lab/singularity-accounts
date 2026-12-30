@@ -1,0 +1,26 @@
+# List of source files containing translatable strings.
+accountskit/src/errors.fn
+accountskit/src/redirect.fn
+singularity-accounts-signin/src/main.fn
+singularity-accounts-signin/src/window.fn
+singularity-accounts/src/build_config.fn
+singularity-accounts/src/bus.fn
+singularity-accounts/src/flows.fn
+singularity-accounts/src/main.fn
+singularity-accounts/src/media_providers.fn
+singularity-accounts/src/oauth.fn
+singularity-accounts/src/prepare.fn
+singularity-accounts/src/probe.fn
+singularity-accounts/src/providers.fn
+singularity-accounts/src/records.fn
+singularity-accounts/src/secrets.fn
+singularity-accounts/src/service.fn
+singularity-cloud-mount/src/bookmarks.fn
+singularity-cloud-mount/src/cache.fn
+singularity-cloud-mount/src/drive_fs.fn
+singularity-cloud-mount/src/faults.fn
+singularity-cloud-mount/src/main.fn
+singularity-cloud-mount/src/names.fn
+singularity-cloud-mount/src/nodes.fn
+singularity-cloud-mount/src/service.fn
+singularity-cloud-mount/src/session.fn
